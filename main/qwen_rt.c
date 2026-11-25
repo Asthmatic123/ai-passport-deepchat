@@ -22,6 +22,7 @@
 #include "esp_timer.h"
 #include "esp_task_wdt.h"
 #include "lwip/sockets.h"
+#include "lwip/tcp.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
@@ -78,33 +79,32 @@ int qw_ui_state(void) {
     }
 }
 
-// ── WS 写帧(客户端全 masked)。payload 就地异或副本发送,免大缓冲 ──
+// ── WS 写帧(客户端全 masked)。2026-11-26 根修(上行发送失败案):整帧拼齐一次写——
+// 原 512B 碎写每帧 7~8 次 syscall,Nagle(小包未确认不续发)+服务器延迟ACK 互钳,
+// 吞吐被锁 ~20-50kbps 而上行需 344kbps,差额 30KB/s 积压 lwip 队列 3~4 秒灌满
+// 发送缓冲+拖垮堆(实测 17K→3.6K),写超时必爆。整帧写+TCP_NODELAY 双管齐下除根。
+static uint8_t s_framebuf[QW_TXBUF_CAP + 14];   // hdr≤4 + mask4 + payload≤4096
 static int ws_write_frame(esp_tls_t *tls, uint8_t opcode, const uint8_t *pl, size_t len) {
-    // 2026-11-26 仪表:写败必报位置/实写/返回码,勿再盲猜(errno 随 esp_tls 报负 mbedtls 码)
-    uint8_t hdr[10];
+    if (len > QW_TXBUF_CAP) return -1;                      // 帧上限=JSON 缓冲容量
     size_t hl;
-    hdr[0] = 0x80 | opcode;
-    if (len < 126)      { hdr[1] = 0x80 | (uint8_t)len; hl = 2; }
-    else if (len <= 0xFFFF) {
-        hdr[1] = 0x80 | 126; hdr[2] = (uint8_t)(len >> 8); hdr[3] = (uint8_t)len; hl = 4;
-    } else return -1;                                   // >64KB 帧本模块不发
+    s_framebuf[0] = 0x80 | opcode;
+    if (len < 126)      { s_framebuf[1] = 0x80 | (uint8_t)len; hl = 2; }
+    else {
+        s_framebuf[1] = 0x80 | 126; s_framebuf[2] = (uint8_t)(len >> 8); s_framebuf[3] = (uint8_t)len; hl = 4;
+    }
     uint32_t mask = (uint32_t)esp_timer_get_time() ^ 0xA5A5F00Fu;
     uint8_t mk[4] = { (uint8_t)mask, (uint8_t)(mask >> 8), (uint8_t)(mask >> 16), (uint8_t)(mask >> 24) };
-    int r;
-    r = esp_tls_conn_write(tls, hdr, hl);
-    if (r != (int)hl) { ESP_LOGW("qwen", "wrf hdr r=%d len=%u", r, (unsigned)len); return -1; }
-    r = esp_tls_conn_write(tls, mk, 4);
-    if (r != 4) { ESP_LOGW("qwen", "wrf mask r=%d len=%u", r, (unsigned)len); return -1; }
-    uint8_t tmp[512];
-    for (size_t off = 0; off < len; ) {
-        size_t c = len - off; if (c > sizeof(tmp)) c = sizeof(tmp);
-        for (size_t i = 0; i < c; i++) tmp[i] = pl[off + i] ^ mk[(off + i) & 3];
-        r = esp_tls_conn_write(tls, tmp, c);
-        if (r != (int)c) {
-            ESP_LOGW("qwen", "wrf body r=%d off=%u c=%u len=%u", r, (unsigned)off, (unsigned)c, (unsigned)len);
+    memcpy(s_framebuf + hl, mk, 4);
+    for (size_t i = 0; i < len; i++) s_framebuf[hl + 4 + i] = pl[i] ^ mk[i & 3];
+    size_t total = hl + 4 + len;
+    size_t off = 0;
+    while (off < total) {
+        int r = esp_tls_conn_write(tls, s_framebuf + off, total - off);
+        if (r <= 0) {
+            ESP_LOGW("qwen", "wrf r=%d off=%u tot=%u", r, (unsigned)off, (unsigned)total);
             return -1;
         }
-        off += c;
+        off += (size_t)r;
     }
     return 0;
 }
@@ -256,6 +256,9 @@ static void qw_task(void *arg) {
             // 写阻塞永堵→喂狗中断 reboot。写超时 1s:堵则败而收会话,不死锁。
             struct timeval wtv = { .tv_sec = 3, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wtv, sizeof(wtv));
+            // 2026-11-26 上行发送失败案:Nagle+服务器延迟ACK 互钳锁吞吐(见 ws_write_frame 注),断之
+            int nd = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
         }
         ESP_LOGI(TAG, "tls ok free=%u maxblk=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
