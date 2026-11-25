@@ -228,12 +228,10 @@ static void qw_task(void *arg) {
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         goto out;
     }
-    rxbuf = malloc(QW_RXBUF_CAP);
-    txbuf = malloc(QW_TXBUF_CAP);
-    s_play = xStreamBufferCreate(QW_PLAY_CAP, 1);
-    s_up   = xStreamBufferCreate(QW_UPQ_CAP, 1);
-    if (!rxbuf || !txbuf || !s_play || !s_up) { failmsg = "内存不足"; goto out; }
-
+    // 2026-11-26 倒序(上行发送失败案):原序先吞 27K 自家缓冲碎堆再 TLS,握手成后
+    // 仅存 free14K/maxblk6K,会话期寸土寸金。今 TLS 握手先行——此刻堆最整最大,
+    // 验签峰值从容;握毕缓释(DYNAMIC_BUFFER)再分 rxbuf/txbuf/流环,峰值错峰。
+    // 握手期无 s_play/s_up:audio_task 的 qw_audio_tick 见 NULL 自流旁路,不碍。
     {
         esp_tls_cfg_t cfg = { .crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 10000 };
         tls = esp_tls_init();
@@ -251,7 +249,14 @@ static void qw_task(void *arg) {
             struct timeval wtv = { .tv_sec = 1, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wtv, sizeof(wtv));
         }
-        ESP_LOGI(TAG, "tls ok free=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+        ESP_LOGI(TAG, "tls ok free=%u maxblk=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        // 握手缓释后再分会话缓冲:峰值错峰,碎片最轻
+        rxbuf = malloc(QW_RXBUF_CAP);
+        txbuf = malloc(QW_TXBUF_CAP);
+        s_play = xStreamBufferCreate(QW_PLAY_CAP, 1);
+        s_up   = xStreamBufferCreate(QW_UPQ_CAP, 1);
+        if (!rxbuf || !txbuf || !s_play || !s_up) { failmsg = "内存不足"; goto out; }
         // WS 握手
         uint8_t key_raw[16];
         for (int i = 0; i < 16; i++) key_raw[i] = (uint8_t)(esp_timer_get_time() >> (i & 7));
