@@ -29,6 +29,8 @@ extern const unsigned char idle240_end[]   asm("_binary_idle240_bin_end");
 #define PB_POOL 4096                      // lv_tjpgd 同款工作区规格
 #define PB_SAVER_N 8                      // 屏保八片(容器 0..7)
 #define PB_IDLE_MS 120000                 // 无操作 120s 回屏保
+#define PB_DIM_MS 20000                   // 爵爷 2026-11-25 令:待机闲 20s 降背光省电
+#define PB_DIM_PCT 25                     // 降后亮度百分比(LED 微亮仍可见)
 
 static uint8_t s_pool[PB_POOL];           // tjpgd 表+MCU 工作区
 static int s_frame = -1;                 // -1 = 尚未起播,下一 tick 从 0 起
@@ -160,6 +162,7 @@ static uint32_t s_roff, s_rsz;                   // 当前片在容器内偏移/
 static int s_mode;                               // 0=屏保八片连播,1=待机动态段循环
 static int s_pending_mode = -1;                  // 待切目标态(由 tick 执行,避免持锁时延)
 static bool s_fade_in;                           // 新片首帧写完後升回背光
+static bool s_dimmed;                            // 真=背光已降至 PB_DIM_PCT(省电)
 static bool s_base_again;                        // 进待机後第二 tick 再贴一次底图(键致 LVGL flush 会吞掉首贴)
 static int64_t s_act_us;                         // 末次按键活动时刻
 static int64_t s_swallow_us;                     // 唤醒后吞键窗口(只针对唤醒那一次按键)
@@ -327,7 +330,9 @@ static void pb_text_row(int y, uint16_t *row, const pb_line_t *ln, int n,
             if (len > left) break;
             lv_font_glyph_dsc_t g = {0};
             if (lv_font_get_glyph_dsc(ft, &g, cp, 0) && !g.is_placeholder) {
-                int by = top + (UI_LH - (int)g.box_h) / 2;
+                // 基线对齐(2026-11-25):字形盒不再逐个居中——标点盒小会被悬半空,
+                // 显如大小不一。字模 ascent=line_height(33)−base_line(10)=23,全行共用基线。
+                int by = top + 13 - (int)g.ofs_y - (int)g.box_h;
                 int gy = y - by;
                 if (gy >= 0 && gy < (int)g.box_h) {
                     const uint8_t *bm = (const uint8_t *)lv_font_get_glyph_static_bitmap(&g);
@@ -457,7 +462,7 @@ static int pb_outfunc(JDEC *jd, void *bitmap, JRECT *rect) {
 
 void demo_playback_reset(void) {
     s_frame = -1; s_rid = 0; s_ropen = 0;
-    s_pending_mode = -1; s_fade_in = false;
+    s_pending_mode = -1; s_fade_in = false; s_dimmed = false;
     extern volatile bool g_lcd_flush_skip;
     g_lcd_flush_skip = false;                    // 退播:LVGL 恢复刷屏
     bsp_display_backlight(100);                  // 推流接回/退播:亮度必达满,防卡黑
@@ -479,7 +484,13 @@ static void pb_goto_clip(int r) { s_rid = (uint8_t)r; s_frame = 0; s_ropen = 0; 
 
 // 爵爷令:任意键唤醒待机动态并重置 120s 计时
 int demo_playback_mode(void) { return s_mode; }   // 0=屏保 1=待机
-void demo_playback_touch(void) { s_act_us = esp_timer_get_time(); }
+void demo_playback_touch(void) {
+    s_act_us = esp_timer_get_time();
+    if (s_dimmed && !s_fade_in && s_pending_mode < 0) {      // 降亮中被按:即时回升,不必等切态
+        s_dimmed = false;
+        bsp_display_backlight(100);
+    }
+}
 void demo_playback_hold(bool on) { s_hold = on; }  // 对话/文字页期间停计时
 void demo_playback_page(bool on) {                // 全屏页进出:进停播、退重贴底图与桌面再续播
     s_page = on;
@@ -659,6 +670,14 @@ bool demo_playback_tick(void) {
         demo_stream_msg_clear();          // 爵爷 2026-11-24 令:进屏保即清台词卡,全屏文字页与历史不动
         s_pending_mode = 0;
     }
+    // 待机闲 20s 降背光省电(爵爷 2026-11-25 令);屏保首帧 fade-in 毕即降。
+    // s_hold(对话/文字页)期间不降:对话中屏是人盯着看的。
+    if (!s_dimmed && !s_hold && s_pending_mode < 0) {
+        if ((s_mode && now - s_act_us > (int64_t)PB_DIM_MS * 1000) || (!s_mode && !s_fade_in)) {
+            s_dimmed = true;
+            bsp_display_backlight(PB_DIM_PCT);
+        }
+    }
     if (now < s_next_us) return false;
     s_next_us += 1000000 / PB_FPS;
     if (now - s_next_us > 3000000) s_next_us = now;
@@ -690,7 +709,7 @@ bool demo_playback_tick(void) {
             bjd.width == 240 && bjd.height == 46)
             bok = jd_decomp(&bjd, pb_outfunc, 0) == JDR_OK;
         bsp_lvgl_unlock();
-        if (s_fade_in) { s_fade_in = false; pb_bl_fade(0, 100); }
+        if (s_fade_in) { s_fade_in = false; pb_bl_fade(0, 100); s_dimmed = false; }
         if (!bok) { ESP_LOGW("play", "idle f%d fail", s_frame); return false; }
         if ((s_frame % 20) == 0)
             ESP_LOGI("play", "idle frame=%d dec=%lldms", s_frame, (esp_timer_get_time() - bd0) / 1000);
@@ -734,7 +753,7 @@ bool demo_playback_tick(void) {
         ok = jd_decomp(&jd, pb_outfunc, 0) == JDR_OK;
     }
     bsp_lvgl_unlock();
-    if (s_fade_in) { s_fade_in = false; pb_bl_fade(0, 100); }   // 新片首帧已写完,再升亮(解败亦须抬亮,防卡黑)
+    if (s_fade_in) { s_fade_in = false; pb_bl_fade(0, 100); s_dimmed = false; }   // 新片首帧已写完,再升亮(解败亦须抬亮,防卡黑)
     if (!ok) { ESP_LOGW("play", "f%d/%d fail", s_rid, s_frame); return false; }
     if (s_mode == 0 && !s_desk_done) {                    // 爵爷清单第 4 条:屏保首次画底部提示
         if (bsp_lvgl_lock(50)) { pb_saver_hint(); s_desk_done = true; bsp_lvgl_unlock(); }
