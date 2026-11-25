@@ -381,15 +381,17 @@ void qw_close(void) {
 // cur_sr 非 16k(切换瞬间)时本拍丢弃,防错率音进上行 ──
 bool qw_audio_tick(const int16_t *mic, size_t bytes, uint32_t cur_sr) {
     if (s_state != QW_ACTIVE || !s_up) return false;
+    // 2026-11-26 根修(上行发送失败案):播报期上行免发零帧——
+    // 零帧占满上行带宽(播报+尾护占 90% 时间)却对 vad 毫无用处,纯属烧吞吐,
+    // 服务器音频洪流期正是它挤死写路。免发:吞吐立省一半,回声污染亦根除。
+    // 代价:插话本就听不见(零帧亦然),无损失;vad 计时连续性服务端自理。
+    if (cur_sr != 16000 || s_responding || esp_timer_get_time() < s_gate_until) {
+        s_playing = s_responding || (s_play && xStreamBufferBytesAvailable(s_play) > 0);
+        return true;                       // 帧照收(保 RX 队列不溢),只是不入上行队
+    }
     uint8_t out[QW_UP_CHUNK];
     size_t ob = bytes < sizeof(out) ? bytes : sizeof(out);
-    if (cur_sr != 16000) {
-        memset(out, 0, ob);               // 切率过渡期:当静默处理
-    } else if (s_responding || esp_timer_get_time() < s_gate_until) {
-        memset(out, 0, ob);               // 门控:播报期+尾护上行零帧
-    } else {
-        memcpy(out, mic, ob);
-    }
+    memcpy(out, mic, ob);
     s_playing = s_responding || (s_play && xStreamBufferBytesAvailable(s_play) > 0);
     xStreamBufferSend(s_up, out, ob, 0);  // 满则丢(网络差时丢上行优于堵死音频任务)
     return true;
