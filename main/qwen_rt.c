@@ -80,6 +80,7 @@ int qw_ui_state(void) {
 
 // ── WS 写帧(客户端全 masked)。payload 就地异或副本发送,免大缓冲 ──
 static int ws_write_frame(esp_tls_t *tls, uint8_t opcode, const uint8_t *pl, size_t len) {
+    // 2026-11-26 仪表:写败必报位置/实写/返回码,勿再盲猜(errno 随 esp_tls 报负 mbedtls 码)
     uint8_t hdr[10];
     size_t hl;
     hdr[0] = 0x80 | opcode;
@@ -89,13 +90,20 @@ static int ws_write_frame(esp_tls_t *tls, uint8_t opcode, const uint8_t *pl, siz
     } else return -1;                                   // >64KB 帧本模块不发
     uint32_t mask = (uint32_t)esp_timer_get_time() ^ 0xA5A5F00Fu;
     uint8_t mk[4] = { (uint8_t)mask, (uint8_t)(mask >> 8), (uint8_t)(mask >> 16), (uint8_t)(mask >> 24) };
-    if (esp_tls_conn_write(tls, hdr, hl) != (int)hl) return -1;
-    if (esp_tls_conn_write(tls, mk, 4) != 4) return -1;
+    int r;
+    r = esp_tls_conn_write(tls, hdr, hl);
+    if (r != (int)hl) { ESP_LOGW("qwen", "wrf hdr r=%d len=%u", r, (unsigned)len); return -1; }
+    r = esp_tls_conn_write(tls, mk, 4);
+    if (r != 4) { ESP_LOGW("qwen", "wrf mask r=%d len=%u", r, (unsigned)len); return -1; }
     uint8_t tmp[512];
     for (size_t off = 0; off < len; ) {
         size_t c = len - off; if (c > sizeof(tmp)) c = sizeof(tmp);
         for (size_t i = 0; i < c; i++) tmp[i] = pl[off + i] ^ mk[(off + i) & 3];
-        if (esp_tls_conn_write(tls, tmp, c) != (int)c) return -1;
+        r = esp_tls_conn_write(tls, tmp, c);
+        if (r != (int)c) {
+            ESP_LOGW("qwen", "wrf body r=%d off=%u c=%u len=%u", r, (unsigned)off, (unsigned)c, (unsigned)len);
+            return -1;
+        }
         off += c;
     }
     return 0;
@@ -246,7 +254,7 @@ static void qw_task(void *arg) {
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             // 2026-11-26 死局实证:写无超时,服务器音频洪流灌满 lwip→heap 塌 21K→5K→
             // 写阻塞永堵→喂狗中断 reboot。写超时 1s:堵则败而收会话,不死锁。
-            struct timeval wtv = { .tv_sec = 1, .tv_usec = 0 };
+            struct timeval wtv = { .tv_sec = 3, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wtv, sizeof(wtv));
         }
         ESP_LOGI(TAG, "tls ok free=%u maxblk=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
