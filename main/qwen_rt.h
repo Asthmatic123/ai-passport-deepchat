@@ -13,7 +13,7 @@ typedef enum {
     QW_CLOSING,     // 拆除中
 } qw_state_t;
 
-bool     qw_ready(void);          // qkey+qwsid 已配
+bool     qw_ready(void);          // qkey 已配(千问云无空间ID)
 qw_state_t qw_state(void);
 void     qw_open(void);           // toggle 开:起 qw_task 建连(非阻塞返回)
 void     qw_close(void);          // toggle 关/退出页:请求拆除

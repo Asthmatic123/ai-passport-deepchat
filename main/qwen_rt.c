@@ -327,7 +327,7 @@ void qw_open(void) {
         return;
     }
     if (s_state != QW_IDLE) return;
-    // 建任务前一次性组串:会话期 qw_ready 纯读,此二串无人再写,无竞态
+    // 建任务前一次性组串:会话期 qw_ready 纯读,此串无人再写,无竞态
     char k[128] = "";
     prov_get("qkey", k, sizeof(k));
     snprintf(s_auth, sizeof(s_auth), "Bearer %s", k);
