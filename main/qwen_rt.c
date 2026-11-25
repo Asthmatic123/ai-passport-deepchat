@@ -246,6 +246,10 @@ static void qw_task(void *arg) {
         if (esp_tls_get_conn_sockfd(tls, &fd) == ESP_OK && fd >= 0) {
             struct timeval tv = { .tv_sec = 0, .tv_usec = 150000 };
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            // 2026-11-26 死局实证:写无超时,服务器音频洪流灌满 lwip→heap 塌 21K→5K→
+            // 写阻塞永堵→喂狗中断 reboot。写超时 1s:堵则败而收会话,不死锁。
+            struct timeval wtv = { .tv_sec = 1, .tv_usec = 0 };
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wtv, sizeof(wtv));
         }
         ESP_LOGI(TAG, "tls ok free=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
         // WS 握手
@@ -300,6 +304,14 @@ static void qw_task(void *arg) {
         for (int i = 0; i < 4 && !s_stop; i++) {
             if (!s_up || xStreamBufferBytesAvailable(s_up) == 0) break;
             if (qw_send_uplink(tls, txbuf) != 0) { failmsg = "上行发送失败"; goto out; }
+        }
+        static int64_t last_hb;
+        if (esp_timer_get_time() - last_hb > 5000000) {
+            last_hb = esp_timer_get_time();
+            ESP_LOGI(TAG, "sess hb free=%u maxblk=%u playing=%d",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                     (int)s_playing);
         }
         bool wb;
         int rl = ws_recv_text(tls, rxbuf, QW_RXBUF_CAP, &wb);
