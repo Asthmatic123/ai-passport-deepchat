@@ -35,7 +35,7 @@
 #define QW_VOICE       "longanqian"   // 千问云文档用名(2026-11-25 PC PoC 实测通)
 #define QW_UP_CHUNK    2560             // 80ms @16k/16bit/mono:帧壳(WS+TLS record)开销减半,2026-11-26 上行发送失败案实证小帧吞吐不敷;500ms vad 判尾远长于 80ms,实时性无损
 #define QW_PLAY_CAP    4096             // 下行 16k 播环 256ms(512→256ms 为 TLS 验签峰值让路,2026-11-26 alloc4437 失败案)
-#define QW_UPQ_CAP     (QW_UP_CHUNK * 4)  // 上行队列 320ms(80ms×4)
+#define QW_UPQ_CAP     (QW_UP_CHUNK * 2)  // 上行队列 160ms(80ms×2):整帧+NODELAY 后排空极快,320ms 过奢徒占 arena(2026-11-26)
 #define QW_RXBUF_CAP   4096             // WS 文本帧重组:音频 delta 帧 ~2.8K,超此截断丢弃(6144→4096 为验签峰值让路)
 #define QW_TXBUF_CAP   4096             // 上行 JSON 帧(2560B PCM→3416B b64+壳<200B);兼纳 session.update ~2K
 #define QW_TAIL_US     500000           // 播报尾护:播毕再门控 0.5s(官方示例同值)
@@ -50,6 +50,12 @@ static int64_t s_gate_until;            // 门控截止(us):最近音频增量 +
 static StreamBufferHandle_t s_play;
 static StreamBufferHandle_t s_up;
 static volatile bool s_playing;
+// 2026-11-26 内存碎片根修:mbedtls 握手把堆打成筛子(inbuf 8K+cert+session 碎块遍布,
+// steady ~22K 永不收缩),握毕 maxblk 16K 竟容不下 4K 流环。对策=大对象先钉:
+// 握手前先分 arena 供两流环存储(xStreamBufferCreateStatic),碎块任其散落余隙。
+static uint8_t *s_arena;                        // play 存储 [0,4096) + up 存储 [4096,4096+QW_UPQ_CAP)
+static StaticStreamBuffer_t s_play_sb, s_up_sb;
+#define QW_ARENA_CAP  (QW_PLAY_CAP + QW_UPQ_CAP)
 
 extern int  prov_get(const char *key, char *buf, size_t cap);
 extern const char *ds_persona_text(void);
@@ -236,10 +242,16 @@ static void qw_task(void *arg) {
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         goto out;
     }
-    // 2026-11-26 倒序(上行发送失败案):原序先吞 27K 自家缓冲碎堆再 TLS,握手成后
-    // 仅存 free14K/maxblk6K,会话期寸土寸金。今 TLS 握手先行——此刻堆最整最大,
-    // 验签峰值从容;握毕缓释(DYNAMIC_BUFFER)再分 rxbuf/txbuf/流环,峰值错峰。
-    // 握手期无 s_play/s_up:audio_task 的 qw_audio_tick 见 NULL 自流旁路,不碍。
+    // 2026-11-26 碎片根修迭代:倒序(TLS 先)虽过验签,却致握毕堆成筛子,4K 流环
+    // 无处安放(maxblk 16384 仍败);正序(缓冲先)又挤爆验签连续块。今择中道:
+    // 仅大对象(流环存储)先钉 arena——14K 一次拿走,余隙任 mbedtls 碎撒;
+    // 小对象(rxbuf/txbuf 各 4K)握毕塞洞即足。握手期无 audio 钩入(会话未 ACTIVE),不碍。
+    s_arena = malloc(QW_ARENA_CAP);
+    if (s_arena) {
+        s_play = xStreamBufferCreateStatic(QW_PLAY_CAP, 1, s_arena, &s_play_sb);
+        s_up   = xStreamBufferCreateStatic(QW_UPQ_CAP, 1, s_arena + QW_PLAY_CAP, &s_up_sb);
+    }
+    if (!s_play || !s_up) { failmsg = "内存不足"; goto out; }
     {
         esp_tls_cfg_t cfg = { .crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 10000 };
         tls = esp_tls_init();
@@ -262,12 +274,10 @@ static void qw_task(void *arg) {
         }
         ESP_LOGI(TAG, "tls ok free=%u maxblk=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-        // 握手缓释后再分会话缓冲:峰值错峰,碎片最轻
+        // 握手缓释后只分小对象(各 4K,塞洞即足);流环大对象已于握手前钉入 arena
         rxbuf = malloc(QW_RXBUF_CAP);
         txbuf = malloc(QW_TXBUF_CAP);
-        s_play = xStreamBufferCreate(QW_PLAY_CAP, 1);
-        s_up   = xStreamBufferCreate(QW_UPQ_CAP, 1);
-        if (!rxbuf || !txbuf || !s_play || !s_up) { failmsg = "内存不足"; goto out; }
+        if (!rxbuf || !txbuf) { failmsg = "内存不足"; goto out; }
         // WS 握手
         uint8_t key_raw[16];
         for (int i = 0; i < 16; i++) key_raw[i] = (uint8_t)(esp_timer_get_time() >> (i & 7));
@@ -344,8 +354,11 @@ out:
         esp_tls_conn_destroy(tls);
     }
     vTaskDelay(pdMS_TO_TICKS(60));        // 等 audio_task 摘钩子
+    // 删序铁则:静态流环存储在 s_arena 内,须先 vStreamBufferDelete 再 free(arena),
+    // 反序即 use-after-free
     if (s_play) { vStreamBufferDelete(s_play); s_play = NULL; }
     if (s_up)   { vStreamBufferDelete(s_up); s_up = NULL; }
+    free(s_arena); s_arena = NULL;
     free(rxbuf); free(txbuf);
     s_responding = false; s_playing = false;
     s_state = QW_IDLE;
