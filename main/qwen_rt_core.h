@@ -1,6 +1,7 @@
 // main/qwen_rt_core.h —— qwen_rt 的纯逻辑(无 ESP-IDF 依赖):base64 与 24k→16k 降采样。
 // 抽出供 host 测试(tools/host_test_qwen_rt.c 直接 include),固件与测试共用同一份实现。
 #pragma once
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -101,4 +102,94 @@ static inline size_t qw_rs24_16(const int16_t *in, size_t nin, int16_t *out, siz
 // ── mic 16k 门控帧:播报期全零,静默期直通。pure 供测试 ──
 static inline void qw_gate_frame(int16_t *pcm, size_t nsamples, int gated) {
     if (gated) memset(pcm, 0, nsamples * 2);
+}
+
+// ── WS 接收重组状态机(纯逻辑,无 ESP 依赖;读写经回调注入) ──
+// 跨拍续收:读超时(reader 回 0)可在帧中任何位置发生,进度全存 state,断点续收不丢残片。
+// buf 满则截断吸收(读完但丢)。ping 自动经 writer 回 pong;pong/未知帧吸收丢弃;close/超长帧=-1。
+// reader 约定:>0 实收字节,0=会阻塞(无数据),<0=连接死。writer 约定:0 成,非 0 败。
+typedef struct {
+    uint8_t hdr[10];                      // 帧头(2 基+至多 8 扩展长)
+    int hdr_need, hdr_got;
+    bool fin; uint8_t op;
+    size_t pl, pl_got;                    // 本帧载荷总长/已收
+    size_t mlen;                          // 本消息已入 buf 字节(跨分片)
+    uint8_t ctrl[125]; size_t ctrl_got;   // ping 载荷(回 pong 用)
+} qw_ws_t;
+// 返回:>0 完整文本/二进制消息长度,0=无完整帧(*would_block 置真=因读超时),-1=连接死。
+static inline int qw_ws_recv(qw_ws_t *s,
+                             int (*reader)(void *ctx, uint8_t *dst, size_t want),
+                             int (*writer)(void *ctx, const uint8_t *src, size_t len),
+                             void *ctx, char *buf, size_t cap, bool *would_block) {
+    *would_block = false;
+    for (int steps = 0; steps < 256; steps++) {
+        // ①帧头未齐:逐段续收
+        if (s->hdr_need == 0) s->hdr_need = 2;
+        if (s->hdr_got < s->hdr_need) {
+            int n = reader(ctx, s->hdr + s->hdr_got, (size_t)(s->hdr_need - s->hdr_got));
+            if (n == 0) { *would_block = true; return 0; }
+            if (n < 0) return -1;
+            s->hdr_got += n;
+            if (s->hdr_got < s->hdr_need) continue;
+            if (s->hdr_need == 2) {       // 基础头齐:定扩展长
+                size_t c7 = s->hdr[1] & 0x7F;
+                if (c7 == 126)      { s->hdr_need = 4;  continue; }
+                else if (c7 == 127) { s->hdr_need = 10; continue; }
+            }
+            // 头齐:落定帧参数
+            s->fin = s->hdr[0] & 0x80;
+            s->op  = s->hdr[0] & 0x0F;
+            size_t c7 = s->hdr[1] & 0x7F;
+            if (c7 < 126)       s->pl = c7;
+            else if (c7 == 126) s->pl = ((size_t)s->hdr[2] << 8) | s->hdr[3];
+            else {
+                s->pl = 0;
+                for (int i = 4; i < 10; i++) s->pl = (s->pl << 8) | s->hdr[i];
+                if (s->pl > 0xFFFF) return -1;    // 超 64KB 单帧不接待
+            }
+            s->pl_got = 0;
+            s->ctrl_got = 0;
+            if (s->op == 0x8) return -1;           // close
+            if (s->op == 0x1 || s->op == 0x2) s->mlen = 0;   // 新数据消息起点
+            else if (s->op != 0x0 && s->op != 0x9 && s->op != 0xA) s->op = 0xF;  // 未知:吸收丢弃
+            if (s->pl == 0) goto frame_done;
+        }
+        // ②载荷续收
+        {
+            size_t left = s->pl - s->pl_got;
+            bool data = (s->op == 0x0 || s->op == 0x1 || s->op == 0x2);
+            size_t room = data && s->mlen < cap - 1 ? cap - 1 - s->mlen : 0;
+            uint8_t dump[256];
+            uint8_t *dst = dump;
+            size_t want = left < sizeof(dump) ? left : sizeof(dump);
+            if (data && room) {
+                dst = (uint8_t *)buf + s->mlen;
+                want = left < room ? left : room;
+                if (want > 1024) want = 1024;
+            }
+            int n = reader(ctx, dst, want);
+            if (n == 0) { *would_block = true; return 0; }
+            if (n < 0) return -1;
+            s->pl_got += (size_t)n;
+            if (data && room) s->mlen += (size_t)n;
+            else if (s->op == 0x9 && s->ctrl_got + (size_t)n <= sizeof(s->ctrl)) {
+                memcpy(s->ctrl + s->ctrl_got, dst, (size_t)n);   // ping 体回收
+                s->ctrl_got += (size_t)n;
+            }
+            if (s->pl_got < s->pl) continue;
+        }
+frame_done:
+        // ③帧毕
+        if (s->op == 0x9 && writer) writer(ctx, s->ctrl, s->ctrl_got);   // ping→pong
+        bool fin = s->fin;
+        bool data_fin = (s->op == 0x0 || s->op == 0x1 || s->op == 0x2);
+        s->hdr_need = 0; s->hdr_got = 0;                // 复位待下一帧头
+        if (data_fin && fin) {
+            size_t len = s->mlen;
+            buf[len] = 0;
+            s->mlen = 0;
+            return len ? (int)len : 0;                  // 空消息按无数据
+        }
+    }
+    return -1;                            // 帧风暴(256 步无一拍让出)
 }

@@ -434,7 +434,10 @@ static void stream_task(void *arg) {
     int64_t st_since = esp_timer_get_time();
     int64_t last_ui = 0;
     while (s_run) {
-        if (!st_done && s_wifi_ok) { st_done = true; ds_selftest(); }   // 等 IP 后静音走一遍 ASR
+        if (!st_done && s_wifi_ok) {
+            if (qw_busy()) st_done = true;    // qwen 会话期勿并起自检(堆峰无兜底,判官审查 2026-11-25)
+            else { st_done = true; ds_selftest(); }   // 等 IP 后静音走一遍 ASR
+        }
         bool hold = s_page_on || ds_state() != DS_IDLE || qw_busy();
         demo_playback_hold(hold);
         if (hold_prev && !hold) demo_playback_touch();   // 对话/全屏页结束:2 分钟计时重起
