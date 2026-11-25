@@ -228,6 +228,46 @@ static int qw_send_uplink(esp_tls_t *tls, char *txbuf) {
     return ws_write_frame(tls, 0x1, (uint8_t *)txbuf, (size_t)hl + 2);
 }
 
+// ── LAN 泵流实验(2026-11-26 吞吐案):NVS 注入 pump=<IP> 后,会话键触发不连云,
+// 改向局域网 PC 裸 TCP 泵流,5s 一报实吞吐——绕开互联网单测板内 RF/lwip 栈。
+// LAN 塌则病在板内驱动,窗扩无益;LAN 通则互联网 RTT 是真凶,方向转 PC 中继。
+static void pump_task(void *arg) {
+    (void)arg;
+    s_state = QW_CONNECTING;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(8898) };
+        inet_aton(s_host, &sa.sin_addr);
+        int nd = 1;
+        if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+            static uint8_t buf[2048];
+            memset(buf, 0xA5, sizeof(buf));
+            int64_t t0 = esp_timer_get_time(), last = t0;
+            size_t sent = 0, seg = 0;
+            ESP_LOGI("pump", "LAN 泵流开");
+            while (!s_stop && esp_timer_get_time() - t0 < 30000000) {
+                int r = send(fd, buf, sizeof(buf), 0);
+                if (r <= 0) { ESP_LOGW("pump", "send 败 r=%d errno=%d", r, errno); break; }
+                sent += r; seg += r;
+                int64_t now = esp_timer_get_time();
+                if (now - last >= 5000000) {
+                    ESP_LOGI("pump", "pump %.1f KB/s total=%uKB heap=%u",
+                             seg * 1e6 / (now - last) / 1024.0, (unsigned)(sent / 1024),
+                             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+                    seg = 0; last = now;
+                }
+            }
+            ESP_LOGI("pump", "LAN 泵流毕 total=%uKB", (unsigned)(sent / 1024));
+        } else ESP_LOGW("pump", "connect %s:8899 败 errno=%d", s_host, errno);
+        close(fd);
+    }
+    s_state = QW_IDLE;
+    demo_stream_ds_notify(0, "泵流毕");
+    demo_stream_ds_notify(3, "泵流毕(见串口)");
+    vTaskDelete(NULL);
+}
+
 static void qw_task(void *arg) {
     (void)arg;
     esp_tls_t *tls = NULL;
@@ -389,7 +429,12 @@ void qw_open(void) {
     s_stop = false;
     memset(&s_rx, 0, sizeof(s_rx));          // 新 TCP 流帧边界重起,残态勿入新会话
     s_state = QW_CONNECTING;
-    if (xTaskCreate(qw_task, "qwen_rt", 8192, NULL, 6, NULL) != pdPASS) {
+    // LAN 泵流暗桩:NVS 有 pump=<IP> 即改向局域网裸 TCP 泵流测吞吐,不连云
+    char pump[32] = "";
+    bool is_pump = prov_get("pump", pump, sizeof(pump)) > 0 && pump[0];
+    if (is_pump) snprintf(s_host, sizeof(s_host), "%s", pump);
+    if (xTaskCreate(is_pump ? pump_task : qw_task, is_pump ? "pump" : "qwen_rt",
+                    8192, NULL, 6, NULL) != pdPASS) {
         s_state = QW_IDLE;                   // 建任务失败即回 IDLE,勿卡 CONNECTING 禁死 DS
         demo_stream_ds_notify(0, "内存不足建Qwen任务败");
         demo_stream_ds_notify(3, "内存不足建Qwen任务败");

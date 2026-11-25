@@ -221,6 +221,11 @@ static esp_err_t h_save(httpd_req_t *r) {
     if (form_get(body, "pass", v, P_VAL) > 0) prov_put("pass", v);
     if (form_get(body, "key",  v, P_VAL) > 0) prov_put("dkey", v);
     if (form_get(body, "qkey",  v, P_VAL) > 0) prov_put("qkey", v);    // 2026-11-25 qwen realtime
+    // LAN 泵流暗桩(2026-11-26 吞吐案):pump=<IP> 注入则会话键改测局域网裸 TCP 吞吐;空值清桩
+    if (strstr(body, "pump=")) {
+        if (form_get(body, "pump", v, P_VAL) > 0) { prov_put("pump", v); ESP_LOGI(TAG, "pump=%s", v); }
+        else { prov_del("pump"); ESP_LOGI(TAG, "pump cleared"); }
+    }
     if (form_get(body, "linkmode", v, P_VAL) > 0) {
         if (!strcmp(v,"ds") || !strcmp(v,"qwen") || !strcmp(v,"auto")) prov_put("linkmode", v);
     }
