@@ -1,0 +1,132 @@
+// main/demo_playback.c —— 本地轮播(推流空闲时自动接管),EAF 引擎版。
+// 片源:flash 内嵌 332 帧 120×120 EAF(reel.eaf,裁顶取景+15fps,kujira 四段+定格各1s)。
+// esp_lv_eaf_player 解出 RGB565 整帧(120×120=28.8KB);画布用**静态 .bss 数组**
+// 注册外部缓冲(s_canvas)注入,不占堆、不被碎片卡死——全家栈 maxblk 仅 7.7KB
+// 时照旧能播。落屏:横向 2× 最近邻铺 240 宽、**隔行只写偶数屏行**(与推流定版
+// 同款的「隔行抽色」观感,奇数行留黑),整宽单行一次 draw_bitmap,不抢 LVGL 画布。
+// 开播前由 stream_task 全屏清黑一次(奇数行垃圾不除会留固定雪花,见 EAF 报告踩坑⑤)。
+// 回滚:playback/定版备份-对齐无滞回-20261119/ 下的 demo_playback.c(tjpgd 版)。
+#include "demo.h"
+#include "bsp_display.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_heap_caps.h"
+#include "esp_eaf_player.h"
+#include <string.h>
+#include <stdbool.h>
+
+extern const unsigned char reel_eaf_start[] asm("_binary_reel_eaf_start");
+extern const unsigned char reel_eaf_end[]   asm("_binary_reel_eaf_end");
+
+#define PB_W 120                         // EAF 逻辑宽(片源 120×120 原生,不砍)
+#define PB_H 120                         // EAF 逻辑高
+#define PB_FPS 15
+#define LCD_W 240                        // 屏宽(PB_W 的 2 倍)
+
+// EAF 帧画布静态 .bss:120×120×2B=28800,绕开堆碎片化(maxblk 仅 7.7KB)。
+// 占固定 RAM,不占堆;播放器 close 不 free(外部注入)。
+static uint8_t s_canvas[PB_W * PB_H * 2];
+
+static esp_eaf_player_t *s_player;       // 惰性 open:首次起播才建
+static int s_frame = -1;                 // -1 = 尚未起播
+static int64_t s_next_us;
+static esp_lcd_panel_handle_t s_panel;
+static uint16_t s_row16[LCD_W];          // 一整屏行(240px,横向2倍)
+static bool s_cleared;                   // 起播已清屏标记
+
+// 120 列 → 240 列(2× 最近邻),写一整行 s_row16。
+static void pb_expand_row(const uint16_t *src) {
+    for (int x = 0; x < PB_W; x++) {
+        uint16_t v = src[x];
+        s_row16[2 * x] = v;
+        s_row16[2 * x + 1] = v;
+    }
+}
+
+// 开播前全屏清黑:隔行只写偶数行,GRAM 上电/残留垃圾会在奇数行留固定雪花。
+// 只在每次起播清一遍(推流刚切走残影也一并刷掉),非每帧清,省 SPI。
+static void pb_clear_screen(void) {
+    static uint16_t black[LCD_W];        // 全黑一行,复用
+    for (int y = 0; y < 240; y++)        // 屏 240 行全刷(含奇数行)
+        esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_W, y + 1, black);
+}
+
+static int64_t s_next_retry_us;          // open 失败退避,免刷屏卡死 stream_task
+#define PB_RETRY_US 2000000
+
+static bool pb_open(void) {
+    if (s_player) return true;
+    if (esp_timer_get_time() < s_next_retry_us) return false;
+    esp_eaf_player_set_frame_buffer(s_canvas, sizeof(s_canvas));  // 外部画布注入
+    esp_eaf_player_config_t cfg = ESP_EAF_PLAYER_CONFIG_DEFAULT();
+    cfg.swap_rgb565_bytes = true;        // 面板大端
+    esp_err_t e = esp_eaf_player_open_memory(reel_eaf_start,
+                  (size_t)(reel_eaf_end - reel_eaf_start), &cfg, &s_player);
+    if (e != ESP_OK || !s_player) {
+        s_next_retry_us = esp_timer_get_time() + PB_RETRY_US;
+        ESP_LOGW("play", "eaf open %s free=%u maxblk=%u", esp_err_to_name(e),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        return false;
+    }
+    const esp_eaf_stream_info_t *info = esp_eaf_player_get_info(s_player);
+    ESP_LOGI("play", "eaf %ux%u %u帧(静态画布) free=%u",
+             info->width, info->height, (unsigned)info->frame_count,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    return info->width == PB_W && info->height == PB_H;
+}
+
+// 开机预热:静态画布不占堆,预热只做一件事——提前 open 建立播放器,免首帧延迟。
+// 不再需要抢堆时机(画布在 .bss),保留此调用点与 demo_stream 的接线。
+void demo_playback_preheat(void) { pb_open(); }
+
+void demo_playback_reset(void) {
+    s_frame = -1;
+    s_cleared = false;                   // 下次起播重新清屏
+    if (s_player) esp_eaf_player_seek(s_player, 0);
+}
+
+// 由 stream_task 在推流空闲时喂:15fps 节拍,到点解一帧画一帧,不到点立刻返回。
+// 返回 true = 本 tick 确实画了片(调用方据此向 PC 要全帧重同步)。
+bool demo_playback_tick(void) {
+    int64_t now = esp_timer_get_time();
+    if (s_frame < 0) { s_frame = 0; s_next_us = now; }   // 起播:首帧立刻画
+    if (now < s_next_us) return false;
+    s_next_us += 1000000 / PB_FPS;
+    if (now - s_next_us > 3000000) s_next_us = now;      // 长时间没喂:重新对表,免赶帧
+
+    if (!s_panel) s_panel = bsp_display_panel();
+    if (!s_panel) return false;
+    if (!pb_open()) return false;
+
+    if (!bsp_lvgl_lock(200)) return false;               // 与 LVGL flush 串行化
+    int64_t d0 = esp_timer_get_time();
+    if (!s_cleared) { pb_clear_screen(); s_cleared = true; }  // 起播先清黑
+    bool ok = false;
+    if (esp_eaf_player_next(s_player) == ESP_OK) {
+        const esp_eaf_frame_t *f = esp_eaf_player_get_frame(s_player);
+        if (f && f->pixels && f->pixel_bytes >= (size_t)PB_W * PB_H * 2) {
+            const uint8_t *px = f->pixels;
+            for (int y = 0; y < PB_H; y++, px += f->stride) {
+                pb_expand_row((const uint16_t *)px);
+                // 隔行抽色:只写偶数屏行 2y,奇数行留黑(开播已清)。
+                esp_lcd_panel_draw_bitmap(s_panel, 0, 2 * y, LCD_W, 2 * y + 1, s_row16);
+            }
+            ok = true;
+        }
+    } else {
+        esp_eaf_player_seek(s_player, 0);                // 片尾回卷
+    }
+    if (ok && (s_frame % 60) == 0) {
+        static int64_t s_fps_t0; static int s_fps_n;
+        int64_t now2 = esp_timer_get_time();
+        if (!s_fps_t0) { s_fps_t0 = now2; s_fps_n = 0; }
+        s_fps_n += 60;
+        ESP_LOGI("play", "frame=%d dec=%lldms fps=%.1f", s_frame,
+                 (now2 - d0) / 1000, s_fps_n * 1e6f / (now2 - s_fps_t0));
+    }
+    bsp_lvgl_unlock();
+    if (ok) s_frame++;
+    return ok;
+}

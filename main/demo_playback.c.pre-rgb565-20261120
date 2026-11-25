@@ -1,0 +1,121 @@
+// main/demo_playback.c —— 本地轮播(推流空闲时自动接管)。
+// 片源:flash 内嵌 438 帧 120×160 JPEG(playback_frames.bin,CMake EMBED_FILES),
+// tjpgd(LVGL 自带,ChaN 许可头保留)流式解码 → 一条 MCU 行攒满 → v2 同款
+// 「整宽单行一次 draw、只写偶数屏行」落屏——与推流观感一致,不占画布不抢堆。
+#include "demo.h"
+#include "bsp_display.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "esp_lcd_panel_ops.h"
+#include <string.h>
+#include <stdbool.h>
+
+extern const unsigned char playback_frames_start[] asm("_binary_playback_frames_bin_start");
+extern const unsigned char playback_frames_end[]   asm("_binary_playback_frames_bin_end");
+
+#include "tjpgd/tjpgd.h"   // vendored 自 LVGL(ChaN tjpgd R0.03,许可头保留)
+#include "lvgl.h"         // bsp_lvgl_lock 声明所需
+
+#define PB_W 60
+#define PB_H 80
+#define PB_FPS 30
+#define PB_POOL 4096                      // lv_tjpgd 同款工作区规格
+
+static uint8_t s_pool[PB_POOL];           // tjpgd 表+MCU 工作区
+static uint8_t s_strip[PB_W * 16 * 3];   // 一条 MCU 行(最多 16 行 RGB888,2.88KB)
+static uint16_t s_row16[PB_W * 4 * 4];   // 4 屏行块(240px×4,横向4倍)
+static int s_frame = -1;                 // -1 = 尚未起播,下一 tick 从 0 起
+static int s_band = 0;                   // 当前攒条带的首行 y
+static int s_band_h = 16;                // 条带行高(jd_prepare 后按 MCU 实高修正)
+static int64_t s_next_us;
+static esp_lcd_panel_handle_t s_panel;
+
+// 爵爷 2026-11-20 令:纯立绘轮播,去一切叠加(文字带/按钮皆撤)。
+
+typedef struct { const uint8_t *p, *end; } pb_src_t;
+
+static size_t pb_infunc(JDEC *jd, uint8_t *buf, size_t nbyte) {
+    pb_src_t *s = jd->device;
+    size_t n = (size_t)(s->end - s->p);
+    if (n > nbyte) n = nbyte;
+    if (buf) memcpy(buf, s->p, n);
+    s->p += n;
+    return n;
+}
+
+// 一条 MCU 行攒满 → 隔行抽色点阵:60 源像素横 4 倍铺满 240,纵 4 倍铺 320;
+// 每源像素在屏 4x4 块中只左上角 1 格写真色,余 15 格涂黑——真隔行点阵观感。
+static void pb_flush_band(int rows) {
+    memset(s_row16, 0, sizeof(s_row16));         // 整块先涂黑
+    for (int y = 0; y < rows; y++) {
+        int ly = s_band + y;                     // 源行 0..79
+        const uint8_t *src = s_strip + (size_t)y * PB_W * 3;
+        uint16_t *row0 = s_row16;                // 真点只写块内第 0 屏行
+        for (int x = 0; x < PB_W; x++) {
+            uint16_t r5 = (uint16_t)(((uint32_t)src[x * 3 + 2] * 31 + 127) >> 8);
+            uint16_t g6 = (uint16_t)(((uint32_t)src[x * 3 + 1] * 63 + 127) >> 8);
+            uint16_t b5 = (uint16_t)(((uint32_t)src[x * 3] * 31 + 127) >> 8);
+            row0[4 * x] = __builtin_bswap16((uint16_t)((r5 << 11) | (g6 << 5) | b5));
+            // 块内其余 15 格(row0[4x+1..3]、row1..3 全行)皆黑,已 memset
+        }
+        // 一次 draw 写 4 屏行块(240 宽×4 高),含黑格,免逐行 SPI 开销
+        esp_lcd_panel_draw_bitmap(s_panel, 0, 4 * ly,
+                                  PB_W * 4, 4 * ly + 4, s_row16);
+    }
+}
+
+static int pb_outfunc(JDEC *jd, void *bitmap, JRECT *rect) {
+    int w = rect->right - rect->left + 1;
+    for (int y = rect->top; y <= rect->bottom; y++)
+        memcpy(s_strip + (size_t)(y - s_band) * PB_W * 3 + (size_t)rect->left * 3,
+               (uint8_t *)bitmap + (size_t)(y - rect->top) * w * 3, (size_t)w * 3);
+    if (rect->right == (int)jd->width - 1) {   // 一整行 MCU 攒满才 flush(逐 16×16 回调,按行末列判)
+        pb_flush_band(rect->bottom - s_band + 1);
+        s_band = rect->bottom + 1;
+    }
+    return 1;   // 继续解码
+}
+
+void demo_playback_reset(void) { s_frame = -1; }
+
+// 由 stream_task 在推流空闲时喂:15fps 节拍,到点解一帧画一帧,不到点立刻返回。
+// 返回 true = 本 tick 确实画了片(调用方据此向 PC 要全帧重同步)。
+bool demo_playback_tick(void) {
+    int64_t now = esp_timer_get_time();
+    if (s_frame < 0) { s_frame = 0; s_next_us = now; }   // 起播:首帧立刻画
+    if (now < s_next_us) return false;
+    s_next_us += 1000000 / PB_FPS;
+    if (now - s_next_us > 3000000) s_next_us = now;   // 长时间没喂:重新对表,免赶帧
+
+    const uint8_t *blob = playback_frames_start;
+    size_t size = (size_t)(playback_frames_end - playback_frames_start);
+    if (size < 16 || memcmp(blob, "FPLY", 4) != 0) return false;
+    unsigned frames = blob[6] | (blob[7] << 8);          // 头:FPLY|u16 版本|u16 帧数|u32 总长
+    if (!frames || frames > 10000) return false;
+    if ((size_t)s_frame >= frames) s_frame = 0;
+    const uint32_t *offs = (const uint32_t *)(blob + 12);
+    size_t off0 = offs[s_frame], off1 = offs[s_frame + 1];
+    if (off1 <= off0 || off1 > size) return false;
+
+    if (!s_panel) s_panel = bsp_display_panel();
+    if (!s_panel) return false;
+    if (!bsp_lvgl_lock(200)) return false;
+    int64_t d0 = esp_timer_get_time();
+    pb_src_t src = { .p = blob + off0, .end = blob + off1 };
+    JDEC jd;
+    JRESULT r = jd_prepare(&jd, pb_infunc, s_pool, sizeof(s_pool), &src);
+    bool ok = false;
+    if (r == JDR_OK) {
+        s_band = 0;
+        s_band_h = jd.msy * 8;                    // MCU 实高(4:2:0=16, 4:4:4=8)
+        if (jd.width == PB_W && jd.height == PB_H) {
+            r = jd_decomp(&jd, pb_outfunc, 0);
+            ok = (r == JDR_OK);
+        }
+    }
+    if (ok && (s_frame % 60) == 0)
+        ESP_LOGI("play", "frame=%d dec=%lldms", s_frame, (esp_timer_get_time() - d0) / 1000);
+    bsp_lvgl_unlock();
+    if (ok) s_frame++;
+    return ok;
+}

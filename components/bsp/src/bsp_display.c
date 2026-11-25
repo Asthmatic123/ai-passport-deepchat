@@ -227,6 +227,8 @@ fail:
     return e;
 }
 
+volatile bool g_lcd_flush_skip;          // 爵门-patch:真=LVGL 暂停刷屏(立绘/播片直写占屏时)
+
 esp_lcd_panel_handle_t bsp_display_panel(void) { return s_panel; }
 
 esp_lcd_panel_io_handle_t bsp_display_io(void) { return s_io; }

@@ -3,6 +3,7 @@
 #pragma once
 
 #include "bsp_button.h"
+#include <stdbool.h>
 
 typedef struct {
     const char *name;
@@ -16,6 +17,44 @@ typedef struct {
 // 各演示页(定义在各自的 .c 里)
 void demo_display_enter(void); void demo_display_exit(void);
 void demo_display_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+
+void demo_pixel_enter(void);  void demo_pixel_exit(void);
+void demo_pixel_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+
+void demo_stream_enter(void); void demo_stream_exit(void);
+void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+void demo_playback_reset(void);              // 本地轮播:回到片头(推流恢复后下次起播用)
+bool demo_playback_tick(void);               // 推流空闲时喂;到点解/画一帧,返回是否真画了
+bool demo_playback_wake(int btn);             // 任意键:唤醒待机动态并重置 120s 计时;真=本键仅唤醒
+bool demo_playback_key_swallow(int btn, int ev); // 只吞唤醒那一次按键的后续事件(350ms 内)
+int  demo_playback_pending(void);              // >=0 表示正在切态(淡入淡出),此时勿丢键
+// 台词卡分页(假流式,爵爷 2026-11-24):翻到末页停住,下一轮复位
+int  demo_playback_card_adv(void);
+bool demo_playback_card_more(void);
+void demo_playback_card_reset(void);
+void demo_playback_card_next_page(void);
+int  demo_playback_mode(void);               // 0=屏保 1=待机
+void demo_playback_touch(void);              // 重置 120s 计时
+void demo_playback_hold(bool on);            // 暂停 120s 计时(对话/文字页中)
+void demo_playback_page(bool on);            // 全屏文字页在身:停播/退页重贴续播
+void demo_playback_msg_trim(bool free_it);   // 上云期让渡气泡画布(13.2KB)
+void demo_playback_restore(void);           // 退页即时整屏重贴底图+小鲸
+bool prov_active(void);                     // 配网页在身
+void prov_start(void);                      // 齿轮:开 AP+配网页+屏显二维码
+void prov_exit(void);                       // 退配网页
+int  prov_get(const char *key, char *buf, size_t cap);   // 读 NVS("ssid"/"pass"/"dkey")
+void demo_playback_bubble_refresh(void);      // 2026-11-23:字幕出字后强贴气泡(不靠一次性 dirty)
+int  demo_stream_icon_sel(void);             // 焦点:0音量− 1音量+ 2台词卡/Mic 3展开 4齿轮
+bool demo_stream_icon_pressed(void);         // OK 按下态
+int  demo_stream_ui_state(void);             // 卡六态:0待机 1录音 2识别 3用户 4思考 5回答
+int  demo_stream_ui_tone(void);              // 文字色档:0象牙白 1暖金 2红(错) 3冰青 4琥珀 5珊瑚
+int  demo_stream_ui_secs(void);              // 当前状态已持续秒数(卡上「识别中 3s」用)
+bool demo_stream_ui_text(char *buf, size_t cap);  // 卡上文字(居中态给固定串,正文态给最新一句)
+int  demo_stream_rec_secs(void);             // 录音秒数(居中态拼 02s)
+int  demo_stream_ui_sig(void);               // 绘制签名:选中/按下/六态/秒数 任一变化即重贴
+int  demo_stream_volume(void);               // 当前音量百分比
+void demo_stream_msg_clear(void);            // 屏保触发:清台词卡文字(全屏页与历史不动)
+uint8_t demo_stream_mouth_frame(void);      // 嘴型 0=闭 1=微开 2=开 3=大张(TTS lip-sync)
 
 void demo_button_enter(void);  void demo_button_exit(void);
 void demo_button_key(bsp_btn_t btn, bsp_btn_ev_t ev);

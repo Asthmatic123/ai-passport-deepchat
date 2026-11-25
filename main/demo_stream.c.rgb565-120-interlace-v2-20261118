@@ -1,0 +1,614 @@
+// main/demo_stream.c —— 推帧实测: WiFi TCP(主)/USB-CDC 收64色索引帧 → 查表展开RGB565 → SPI。
+// 协议: [0xA5 0x5A][w:u16le][h:u16le] + w*h B 索引(1B/px, 共享64色表)。
+// 色表由 PC 端生成后同协议下发一次(特殊帧: w=0,h=64,数据=64*3B RGB888)。
+// WiFi: STA 连 CONFIG_DEMO_WIFI_SSID/PASSWORD, TCP 服务 :8080, 连上后收帧。
+// USB-CDC 路保留作 fallback(无凭据或 WiFi 失败时用)。
+#include "demo.h"
+#include "demo_radio.h"
+#include "bsp_display.h"
+#include "ui_pixel.h"
+#include "esp_lcd_panel_ops.h"
+#include "driver/usb_serial_jtag.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "lwip/sockets.h"
+#include "lwip/inet.h"
+#include "lvgl.h"
+#include "esp_err.h"
+#include "esp_log.h"
+#include "esp_heap_caps.h"
+#include <string.h>
+#include <errno.h>
+
+#define FW 240
+#define FH 240
+#define MERGE_GAP 0    // 不合并:整宽每行仅 ~41us,合并反而多刷行(实测放大 4 倍)
+#define TCP_PORT 8080
+
+static lv_obj_t *s_scr;
+static TaskHandle_t s_task;
+static volatile bool s_run;
+static uint16_t s_row16[FW];
+static uint8_t *s_idx;            // 整帧索引缓冲(运行期分配 57.6KB):收满再落屏,避免半帧/跨帧撕裂
+static uint8_t s_mono[FW*FH/8];   // 1bpp 帧 7200B:静态,不抢 WiFi 需要的堆
+static uint16_t *s_chunk;         // RGB565 块缓冲:行数运行期定(80/40/20)
+static int s_chunk_rows;
+static volatile int s_fps, s_frames, s_bad;
+static volatile bool s_streaming, s_have_pal;
+static uint16_t s_pal[64];             // 64色 RGB565 查表(旧帧型用)
+static uint16_t s_pal256[256];         // 256色 RGB565 查表(8bpp 行差分帧型用)
+static uint8_t  s_row8b[FW];           // 单行 8bpp 索引暂存
+static volatile bool s_wifi_ok;
+static int s_sock = -1;
+static esp_netif_t *s_netif;
+static esp_event_handler_instance_t s_ev_wifi, s_ev_ip;
+
+static void set_pal_from_rgb888(const uint8_t *p) {
+    for (int i = 0; i < 64; i++) {
+        uint8_t r=p[i*3], g=p[i*3+1], b=p[i*3+2];
+        // 标准 RGB565:端序由 esp_lcd_panel_draw_bitmap/面板驱动负责,应用层禁止再 bswap
+        s_pal[i]=((r&0xF8)<<8)|((g&0xFC)<<3)|(b>>3);
+    }
+    s_have_pal=true;
+}
+
+// 抽象读源:USB-CDC 或 TCP socket
+// 注意:recv 的 EAGAIN 是"暂时没数据",不等于断线。PC 侧建调色板要数秒,
+// 曾把超时当断线 → 刚 accept 就 close → 对端 Broken pipe。
+// 另:逐行 recv 每帧 240 次系统调用会把吞吐压到 ~400KB/s,故 4KB 整块读再切。
+static uint8_t s_rx[4096];
+static size_t s_rxlen, s_rxpos;
+
+static int tcp_fill(int timeout_ms) {
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+    setsockopt(s_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    int64_t t0 = esp_timer_get_time();
+    while (s_run) {
+        int r = recv(s_sock, s_rx, sizeof(s_rx), 0);
+        if (r > 0) return r;
+        if (r == 0) break;                                    // 对端正常关闭
+        if (errno != EAGAIN && errno != EWOULDBLOCK) break;   // 真错误
+        if ((esp_timer_get_time() - t0) / 1000 >= timeout_ms) return -1; // 超时:重试
+    }
+    close(s_sock); s_sock = -1; s_streaming = false;
+    return -1;
+}
+
+static int read_src(void *buf, size_t len, int timeout_ms) {
+    if (s_sock >= 0) {
+        if (s_rxpos >= s_rxlen) {
+            int r = tcp_fill(timeout_ms);
+            if (r <= 0) return r;
+            s_rxlen = (size_t)r; s_rxpos = 0;
+        }
+        size_t n = s_rxlen - s_rxpos;
+        if (n > len) n = len;
+        memcpy(buf, s_rx + s_rxpos, n);
+        s_rxpos += n;
+        return (int)n;
+    }
+    return usb_serial_jtag_read_bytes(buf, len, timeout_ms / portTICK_PERIOD_MS);
+}
+
+static void on_got_ip(void *a, esp_event_base_t b, int32_t id, void *d) {
+    ip_event_got_ip_t *e = d;
+    ESP_LOGI("stream", "IP: " IPSTR, IP2STR(&e->ip_info.ip));
+    s_wifi_ok = true;
+}
+static void on_wifi_disc(void *a, esp_event_base_t b, int32_t id, void *d) {
+    s_wifi_ok = false;
+    esp_wifi_connect();
+}
+
+static esp_err_t wifi_start(void) {
+    // NVS + netif + 默认事件循环缺一不可;esp_netif_create_default_wifi_sta 依赖它们,
+    // 缺了会 ESP_ERROR_CHECK abort(白屏后复位即此)。
+    esp_err_t e = demo_radio_nvs_prepare();
+    if (e != ESP_OK) return e;
+    e = demo_radio_network_prepare();
+    if (e != ESP_OK) return e;
+    esp_netif_t *n = esp_netif_next(NULL);
+    while (n && esp_netif_get_ifkey(n) != NULL &&
+           strcmp(esp_netif_get_ifkey(n), "WIFI_STA_DEF")) n = esp_netif_next(n);
+    if (n) { s_netif = n; ESP_LOGI("stream","reuse sta netif"); }
+    else {
+        s_netif = esp_netif_create_default_wifi_sta();
+        if (!s_netif) return ESP_ERR_NO_MEM;
+    }
+    wifi_init_config_t ic = WIFI_INIT_CONFIG_DEFAULT();
+    e = esp_wifi_init(&ic);
+    if (e != ESP_OK && e != ESP_ERR_WIFI_INIT_STATE) return e;
+    e = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED,
+                                            on_wifi_disc, NULL, &s_ev_wifi);
+    if (e != ESP_OK) return e;
+    e = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                            on_got_ip, NULL, &s_ev_ip);
+    if (e != ESP_OK) return e;
+    wifi_config_t c = {0};
+    strlcpy((char*)c.sta.ssid, CONFIG_DEMO_WIFI_SSID, sizeof(c.sta.ssid));
+    strlcpy((char*)c.sta.password, CONFIG_DEMO_WIFI_PASSWORD, sizeof(c.sta.password));
+    e = esp_wifi_set_mode(WIFI_MODE_STA);
+    if (e != ESP_OK && e != ESP_ERR_WIFI_INIT_STATE) return e;
+    e = esp_wifi_set_config(WIFI_IF_STA, &c);
+    if (e != ESP_OK) return e;
+    e = esp_wifi_start();
+    if (e != ESP_OK && e != ESP_ERR_WIFI_INIT_STATE) return e;
+    // 省电模式会让收包延迟到数百 ms(实测 ping 306ms),推帧必须关掉。
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    return esp_wifi_connect();
+}
+
+static int tcp_accept(void) {
+    int l = socket(AF_INET, SOCK_STREAM, 0);
+    if (l < 0) return -1;
+    int one = 1; setsockopt(l, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET; a.sin_port = htons(TCP_PORT);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(l, (struct sockaddr*)&a, sizeof(a)) || listen(l, 1)) { close(l); return -1; }
+    struct timeval tv = { .tv_sec = 30 };
+    setsockopt(l, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ESP_LOGI("stream", "tcp :%d listen", TCP_PORT);
+    int s = accept(l, NULL, NULL);
+    close(l);
+    if (s >= 0) {
+        s_rxpos = s_rxlen = 0;   // 新连接:丢弃上一条残留
+        int one = 1, rcv = 16384;
+        setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));  // 关 Nagle:小帧别攒
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof(rcv));   // 堆只有 73KB,勿求大窗
+        ESP_LOGI("stream", "tcp client in");
+    }
+    return s;
+}
+
+static void log_fps(int64_t *t0, int *fc) {
+    int64_t el = esp_timer_get_time() - *t0;
+    if (el > 2000000) {
+        s_fps = *fc * 1000000 / el; *fc = 0; *t0 = esp_timer_get_time();
+        ESP_LOGI("stream", "fps=%d frames=%d bad=%d %s free=%u minblk=%u", s_fps, s_frames, s_bad,
+                 s_sock >= 0 ? "wifi" : "usb",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    }
+}
+
+static void stream_task(void *arg) {
+    esp_lcd_panel_handle_t panel = bsp_display_panel();
+    int64_t t0 = esp_timer_get_time(); int fc = 0;
+    bool use_usb = !usb_serial_jtag_is_driver_installed() ? false : true;
+    uint8_t wh[4];
+    // WiFi 初始化放在本任务里:enter() 持 LVGL 锁,wifi 起栈要数百 ms,
+    // 在锁内做会饿死 LVGL/看门狗,表现为白屏后复位。
+    esp_err_t we = wifi_start();
+    if (we != ESP_OK) ESP_LOGW("stream", "wifi start %s, fallback usb", esp_err_to_name(we));
+    if (!s_chunk) {
+        static const int cand[] = { 80, 40, 20 };
+        for (int i = 0; i < 3 && !s_chunk; i++) {
+            s_chunk = heap_caps_malloc((size_t)FW * cand[i] * 2, MALLOC_CAP_8BIT);
+            if (s_chunk) s_chunk_rows = cand[i];
+        }
+        ESP_LOGI("stream", "chunk=%p rows=%d free=%u", s_chunk, s_chunk_rows,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    }
+    t0 = esp_timer_get_time();
+    while (s_run) {
+        // WiFi 分支:等连上 → 起服务 → 收帧;USB 作 fallback
+        if (s_wifi_ok && s_sock < 0) s_sock = tcp_accept();
+        if (!s_wifi_ok && !use_usb) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
+        uint8_t b;
+        if (read_src(&b, 1, 500) != 1) continue;
+        if (b != 0xA5) continue;
+        if (read_src(&b, 1, 500) != 1) continue;
+        if (b != 0x5A) { s_bad++; continue; }
+        size_t n = 0;
+        while (n < 4) {
+            int g = read_src(wh + n, 4 - n, 500);
+            if (g <= 0) break;
+            n += g;
+        }
+        if (n < 4) { s_bad++; continue; }
+        int w = wh[0] | (wh[1] << 8), h = wh[2] | (wh[3] << 8);
+        if (w == 0 && h == 64) {          // 色表帧: 192B RGB888
+            uint8_t pb[192]; size_t n=0;
+            while (n<192) { int g=read_src(pb+n,192-n,2000); if(g<=0)break; n+=g; }
+            set_pal_from_rgb888(pb); continue;
+        }
+        if (w == 0 && h == 256) {         // 256 色表帧: 768B RGB888
+            uint8_t pb[768]; size_t m = 0;
+            while (m < sizeof(pb)) { int g = read_src(pb + m, sizeof(pb) - m, 2000); if (g <= 0) break; m += g; }
+            if (m == sizeof(pb)) {
+                for (int i = 0; i < 256; i++) {
+                    uint8_t r = pb[i*3], g = pb[i*3+1], b = pb[i*3+2];
+                    s_pal256[i] = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+                }
+            }
+            continue;
+        }
+        if (w == FW && (h == 3 || h == 4)) {   // 8bpp 行差分:h=3 行掩码+变化行;h=4 全帧
+            if (!s_chunk) { s_bad++; continue; }
+            if (!bsp_lvgl_lock(500)) { s_bad++; continue; }
+            int64_t d0 = esp_timer_get_time();
+            uint8_t mask[FW / 8];
+            bool ok8 = true;
+            if (h == 3) {
+                size_t m = 0;
+                while (m < sizeof(mask)) { int g = read_src(mask + m, sizeof(mask) - m, 2000); if (g <= 0) { ok8 = false; break; } m += g; }
+            } else {
+                memset(mask, 0xFF, sizeof(mask));
+            }
+            int changed = 0;
+            for (int y = 0; ok8 && y < FH; ) {
+                if (!((mask[y >> 3] >> (7 - (y & 7))) & 1)) { y++; continue; }
+                int y0 = y;
+                while (y < FH && ((mask[y >> 3] >> (7 - (y & 7))) & 1)) y++;
+                changed += y - y0;
+                for (int c = y0; c < y; c += s_chunk_rows) {
+                    int rows = (y - c < s_chunk_rows) ? (y - c) : s_chunk_rows;
+                    for (int r = 0; r < rows; r++) {
+                        size_t m = 0;
+                        while (m < FW) { int g = read_src(s_row8b + m, FW - m, 2000); if (g <= 0) { s_bad++; ok8 = false; break; } m += g; }
+                        if (!ok8) break;
+                        uint16_t *dst = s_chunk + r * FW;
+                        for (int x = 0; x < FW; x++) dst[x] = __builtin_bswap16(s_pal256[s_row8b[x]]);
+                    }
+                    if (!ok8) break;
+                    esp_lcd_panel_draw_bitmap(panel, 0, 40 + c, FW, 40 + c + rows, s_chunk);
+                }
+            }
+            if (ok8) {
+                s_streaming = true; fc++; s_frames++;
+                if (s_frames % 60 == 0) {
+                    int64_t dm = (esp_timer_get_time() - d0) / 1000;
+                    ESP_LOGI("stream", "draw=%lldms 8bpp %s rows=%d", dm, h == 4 ? "key" : "diff", changed);
+                }
+            }
+            bsp_lvgl_unlock();
+            log_fps(&t0, &fc);
+            continue;
+        }
+        if (w == 120 && h == 8) {        // 120x120 RGB565 原色:2 倍整数放大,行差分
+            if (!bsp_lvgl_lock(500)) { s_bad++; continue; }
+            int64_t d0 = esp_timer_get_time();
+            uint8_t mask[15];
+            bool okr = true;
+            size_t m = 0;
+            while (m < sizeof(mask)) { int g = read_src(mask + m, sizeof(mask) - m, 2000); if (g <= 0) { okr = false; break; } m += g; }
+            int changed = 0;
+            for (int y = 0; okr && y < 120; ) {
+                if (!((mask[y >> 3] >> (7 - (y & 7))) & 1)) { y++; continue; }
+                int y0 = y;
+                while (y < 120 && ((mask[y >> 3] >> (7 - (y & 7))) & 1)) y++;
+                changed += y - y0;
+                for (int c = y0; c < y; c++) {
+                    size_t need = 120 * 2, g = 0;
+                    while (g < need) { int r = read_src(s_mono + g, need - g, 2000); if (r <= 0) { s_bad++; okr = false; break; } g += r; }
+                    if (!okr) break;
+                    for (int x = 0; x < FW; x++) {
+                        int sx = x >> 1;                      // 2 倍整数放大
+                        uint16_t v = (uint16_t)s_mono[2*sx] | ((uint16_t)s_mono[2*sx+1] << 8);
+                        s_row16[x] = __builtin_bswap16(v);     // 面板要大端
+                    }
+                    // 隔行:只写偶数屏行,每行一次调用(与 8bpp 验收版同机制)
+                    esp_lcd_panel_draw_bitmap(panel, 0, 40 + 2*c, FW, 40 + 2*c + 1, s_row16);
+                }
+            }
+            if (okr) {
+                s_streaming = true; fc++; s_frames++;
+                if (s_frames % 60 == 0) {
+                    int64_t dm = (esp_timer_get_time() - d0) / 1000;
+                    ESP_LOGI("stream", "draw=%lldms rgb120 rows=%d", dm, changed);
+                }
+            }
+            bsp_lvgl_unlock();
+            log_fps(&t0, &fc);
+            continue;
+        }
+        if (w == 120 && h == 5) {        // 8bpp 120x120 行差分:2 倍整数放大,不隔行
+            if (!s_chunk) { s_bad++; continue; }
+            if (!bsp_lvgl_lock(500)) { s_bad++; continue; }
+            int64_t d0 = esp_timer_get_time();
+            uint8_t mask[15];
+            bool ok5 = true;
+            size_t m = 0;
+            while (m < sizeof(mask)) { int g = read_src(mask + m, sizeof(mask) - m, 2000); if (g <= 0) { ok5 = false; break; } m += g; }
+            int changed = 0;
+            int64_t tr = 0, td = 0;
+            for (int y = 0; ok5 && y < 120; ) {
+                if (!((mask[y >> 3] >> (7 - (y & 7))) & 1)) { y++; continue; }
+                int y0 = y;
+                while (y < 120 && ((mask[y >> 3] >> (7 - (y & 7))) & 1)) y++;
+                changed += y - y0;
+                for (int c = y0; c < y; ) {
+                    int rows = (y - c < 20) ? (y - c) : 20;
+                    int64_t q0 = esp_timer_get_time();
+                    size_t need = (size_t)rows * 120, g = 0;
+                    while (g < need) { int r = read_src(s_mono + g, need - g, 2000); if (r <= 0) { s_bad++; ok5 = false; break; } g += r; }
+                    if (!ok5) break;
+                    tr += esp_timer_get_time() - q0;
+                    int64_t q1 = esp_timer_get_time();
+                    for (int r = 0; r < rows; r++) {
+                        const uint8_t *src = s_mono + r * 120;
+                        for (int x = 0; x < 120; x++) {          // 横向 2 倍
+                            uint16_t px = __builtin_bswap16(s_pal256[src[x]]);
+                            s_row16[2*x] = px; s_row16[2*x+1] = px;
+                        }
+                        // 固定隔行:只写偶数屏行(爵爷验收版)
+                        esp_lcd_panel_draw_bitmap(panel, 0, 40 + 2*(c+r), FW, 40 + 2*(c+r) + 1, s_row16);
+                    }
+                    td += esp_timer_get_time() - q1;
+                    c += rows;
+                }
+            }
+            if (ok5) {
+                s_streaming = true; fc++; s_frames++;
+                if (s_frames % 60 == 0) {
+                    int64_t dm = (esp_timer_get_time() - d0) / 1000;
+                    ESP_LOGI("stream", "draw=%lldms 8bpp120 rows=%d recv=%lldms spi=%lldms", dm, changed, tr/1000, td/1000);
+                }
+            }
+            bsp_lvgl_unlock();
+            log_fps(&t0, &fc);
+            continue;
+        }
+        if (w == 120 && h == 120) {       // 4bpp 120x120 · 16色(色表前16项) · 240面板固定隔行
+            if (!s_chunk) { s_bad++; continue; }
+            if (!bsp_lvgl_lock(500)) { s_bad++; continue; }
+            int64_t d0 = esp_timer_get_time();
+            const size_t need = 120u * 120u / 2;      // 7200B,每像素 4bit
+            size_t m = 0;
+            bool ok4 = true;
+            while (m < need) {
+                int g = read_src(s_mono + m, need - m, 2000);
+                if (g <= 0) { s_bad++; ok4 = false; break; }
+                m += g;
+            }
+            if (ok4) {
+                for (int y = 0; y < 120; y++) {
+                    const uint8_t *row = s_mono + y * 60;   // 120px / 2
+                    for (int x = 0; x < 120; x++) {
+                        uint8_t b = row[x >> 1];
+                        uint8_t idx = (x & 1) ? (b & 0x0F) : (b >> 4);
+                        uint16_t c = __builtin_bswap16(s_pal[idx & 15]);
+                        s_row16[2 * x] = c;
+                        s_row16[2 * x + 1] = c;             // 横向 2 倍
+                    }
+                    // 固定隔行:只写偶数行,奇数行恒黑(进入页面时清过一次)
+                    esp_lcd_panel_draw_bitmap(panel, 0, 40 + 2 * y, FW, 40 + 2 * y + 1, s_row16);
+                }
+                s_streaming = true; fc++; s_frames++;
+                if (s_frames % 60 == 0) {
+                    int64_t dm = (esp_timer_get_time() - d0) / 1000;
+                    ESP_LOGI("stream", "draw=%lldms 4bpp120 interlace", dm);
+                }
+            }
+            bsp_lvgl_unlock();
+            log_fps(&t0, &fc);
+            continue;
+        }
+        if (w == FW && h == 2) {          // 矩形差分:nRects + 每块(x0,y0,x1,y1)+1bpp 数据
+            if (!s_chunk) { s_bad++; continue; }
+            if (!bsp_lvgl_lock(500)) { s_bad++; continue; }   // 与 LVGL flush 串行化,防 SPI 断言
+            int64_t d0 = esp_timer_get_time();
+            uint8_t nr = 0;
+            bool okr = true;
+            if (read_src(&nr, 1, 2000) != 1) { s_bad++; continue; }
+            int rects = 0, drawn = 0;
+            for (int i = 0; i < nr && okr; i++) {
+                uint8_t hd[4];
+                size_t n = 0;
+                while (n < 4) {
+                    int g = read_src(hd + n, 4 - n, 2000);
+                    if (g <= 0) { s_bad++; okr = false; break; }
+                    n += g;
+                }
+                if (!okr) break;
+                int x0 = hd[0], y0 = hd[1], x1 = hd[2], y1 = hd[3];
+                if (x1 <= x0 || y1 <= y0 || x1 > FW || y1 > FH) { okr = false; break; }
+                int rw = x1 - x0, rh = y1 - y0, rstride = (rw + 7) / 8;
+                size_t need = (size_t)rstride * rh, m = 0;
+                if (need > sizeof(s_mono)) { okr = false; break; }
+                while (m < need) {
+                    int g = read_src(s_mono + m, need - m, 2000);
+                    if (g <= 0) { s_bad++; okr = false; break; }
+                    m += g;
+                }
+                if (!okr) break;
+                rects++;
+                for (int yy = 0; yy < rh; yy += s_chunk_rows) {      // 高块按缓冲容量分段
+                    int rows = (rh - yy < s_chunk_rows) ? (rh - yy) : s_chunk_rows;
+                    for (int r = 0; r < rows; r++) {
+                        const uint8_t *src = s_mono + (yy + r) * rstride;
+                        uint16_t *dst = s_chunk + r * rw;
+                        for (int x = 0; x < rw; x++)
+                            dst[x] = ((src[x >> 3] >> (7 - (x & 7))) & 1) ? 0xFFFF : 0x0000;
+                    }
+                    esp_lcd_panel_draw_bitmap(panel, x0, 40 + y0 + yy, x1, 40 + y0 + yy + rows, s_chunk);
+                    drawn += rows;
+                }
+            }
+            if (okr) {
+                s_streaming = true; fc++; s_frames++;
+                if (s_frames % 60 == 0) {
+                    int64_t dm = (esp_timer_get_time() - d0) / 1000;
+                    ESP_LOGI("stream", "draw=%lldms rect n=%d rows=%d", dm, rects, drawn);
+                }
+            }
+            bsp_lvgl_unlock();
+            log_fps(&t0, &fc);
+            continue;
+        }
+        if (w == FW && (h == 0 || h == 1)) {   // 1bpp 黑白:h=0 全帧(7200B);h=1 行差分
+            if (!s_chunk) { s_bad++; continue; }
+            // LVGL flush 与本任务直写共用同一条 SPI,不加锁会撞 bus_lock 直接断言崩溃
+            if (!bsp_lvgl_lock(500)) { s_bad++; continue; }
+            const int stride = FW / 8;
+            bool okm = true;
+            int64_t d0 = esp_timer_get_time();
+            int changed = FH;
+            if (h == 0) {
+                size_t need = (size_t)FW * FH / 8, n = 0;
+                while (n < need) {
+                    int g = read_src(s_mono + n, need - n, 2000);
+                    if (g <= 0) { s_bad++; okm = false; break; }
+                    n += g;
+                }
+            } else {
+                // 差分:收齐 30B 掩码,再按连续 run 收数据并即时落屏。
+                // 只写变化行 → 写入时间 1~3ms,远快于面板 16.7ms 扫描,撕裂消失。
+                uint8_t mask[FW / 8];
+                size_t n = 0;
+                while (n < sizeof(mask)) {
+                    int g = read_src(mask + n, sizeof(mask) - n, 2000);
+                    if (g <= 0) { s_bad++; okm = false; break; }
+                    n += g;
+                }
+                changed = 0;
+                for (int r = 0; okm && r < FH; r++) {
+                    if (!((mask[r >> 3] >> (7 - (r & 7))) & 1)) continue;
+                    changed++;
+                    size_t m = 0;
+                    while (m < (size_t)stride) {
+                        int g = read_src(s_mono + r * stride + m, stride - m, 2000);
+                        if (g <= 0) { s_bad++; okm = false; break; }
+                        m += g;
+                    }
+                }
+                // 把小间隔并入同一次落屏:分隔两段的 SPI 调用开销(~0.4ms)比多刷几行还贵。
+                // 未变行仍在 s_mono 里,直接沿用旧数据即可,画面不会出错。
+                if (okm) {
+                    uint8_t exp[FW / 8];
+                    memcpy(exp, mask, sizeof(exp));
+                    for (int r = 0; r < FH; r++) {
+                        if (!((mask[r >> 3] >> (7 - (r & 7))) & 1)) continue;
+                        for (int d = 1; d <= MERGE_GAP && r + d < FH; d++)
+                            exp[(r + d) >> 3] |= (uint8_t)(1u << (7 - ((r + d) & 7)));
+                    }
+                    for (int y = 0; y < FH; ) {
+                        if (!((exp[y >> 3] >> (7 - (y & 7))) & 1)) { y++; continue; }
+                        int y0 = y;
+                        while (y < FH && ((exp[y >> 3] >> (7 - (y & 7))) & 1)) y++;
+                        int y1 = y;
+                        for (int c = y0; c < y1; c += s_chunk_rows) {
+                            int rows = (y1 - c < s_chunk_rows) ? (y1 - c) : s_chunk_rows;
+                            for (int y2 = 0; y2 < rows; y2++) {
+                                const uint8_t *src = s_mono + (c + y2) * stride;
+                                uint16_t *dst = s_chunk + y2 * FW;
+                                for (int x = 0; x < FW; x++)
+                                    dst[x] = ((src[x >> 3] >> (7 - (x & 7))) & 1) ? 0xFFFF : 0x0000;
+                            }
+                            esp_lcd_panel_draw_bitmap(panel, 0, 40 + c, FW, 40 + c + rows, s_chunk);
+                        }
+                    }
+                }
+            }
+            if (okm && h == 0) {   // 全帧:整幅落屏(分块)
+                for (int y0 = 0; y0 < FH; y0 += s_chunk_rows) {
+                    int rows = (FH - y0 < s_chunk_rows) ? (FH - y0) : s_chunk_rows;
+                    for (int y = 0; y < rows; y++) {
+                        const uint8_t *src = s_mono + (y0 + y) * stride;
+                        uint16_t *dst = s_chunk + y * FW;
+                        for (int x = 0; x < FW; x++)
+                            dst[x] = ((src[x >> 3] >> (7 - (x & 7))) & 1) ? 0xFFFF : 0x0000;
+                    }
+                    esp_lcd_panel_draw_bitmap(panel, 0, 40 + y0, FW, 40 + y0 + rows, s_chunk);
+                }
+            }
+            if (okm) {
+                s_streaming = true; fc++; s_frames++;
+                if (s_frames % 60 == 0) {
+                    int64_t dm = (esp_timer_get_time() - d0) / 1000;
+                    ESP_LOGI("stream", "draw=%lldms %s rows=%d", dm, h ? "diff" : "full", changed);
+                }
+            }
+            bsp_lvgl_unlock();
+            log_fps(&t0, &fc);
+            continue;
+        }
+        if (w != FW || h != FH || !s_have_pal) { s_bad++; continue; }
+        if (!s_idx) {   // 彩色路径首次用到才申请,避免抢 WiFi 的堆
+            s_idx = heap_caps_malloc((size_t)FW * FH, MALLOC_CAP_8BIT);
+            ESP_LOGI("stream", "idx=%p free=%u", s_idx,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+            if (!s_idx) { s_bad++; continue; }
+        }
+        s_streaming = true;
+        bool ok=true;
+        for (int y = 0; y < h && s_run; y++) {
+            size_t n = 0;
+            while (n < FW) {
+                int g = read_src(s_idx + y * FW + n, FW - n, 2000);
+                if (g <= 0) { s_bad++; ok=false; break; }
+                n += g;
+            }
+            if (!ok) break;
+        }
+        if (ok) {
+            // 整帧到齐后再落屏:边收边刷会跨帧撕裂
+            if (!bsp_lvgl_lock(500)) { s_bad++; continue; }
+            if (s_chunk) {
+                for (int y0 = 0; y0 < FH; y0 += s_chunk_rows) {
+                    int rows = (FH - y0 < s_chunk_rows) ? (FH - y0) : s_chunk_rows;
+                    for (int y = 0; y < rows; y++) {
+                        const uint8_t *src = s_idx + (y0 + y) * FW;
+                        uint16_t *dst = s_chunk + y * FW;
+                        for (int x = 0; x < FW; x++) dst[x] = __builtin_bswap16(s_pal[src[x] & 63]);
+                    }
+                    esp_lcd_panel_draw_bitmap(panel, 0, 40 + y0, FW, 40 + y0 + rows, s_chunk);
+                }
+            } else {   // 缓冲申请失败时退回逐行(慢但不黑屏)
+                for (int y = 0; y < FH; y++) {
+                    const uint8_t *src = s_idx + y * FW;
+                    for (int x = 0; x < FW; x++) s_row16[x] = __builtin_bswap16(s_pal[src[x] & 63]);
+                    esp_lcd_panel_draw_bitmap(panel, 0, 40 + y, FW, 40 + y + 1, s_row16);
+                }
+            }
+            bsp_lvgl_unlock();
+            fc++; s_frames++;
+        }
+        log_fps(&t0, &fc);
+    }
+    s_streaming = false;
+    vTaskDelete(NULL);
+}
+
+void demo_stream_enter(void) {
+    // 裸屏:Stream 页脱离 LVGL 重绘——LVGL 每次 flush 会盖掉 draw_bitmap 直写帧。
+    s_scr = lv_obj_create(NULL);
+    lv_obj_remove_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(s_scr, lv_color_hex(0x000000), 0);
+    lv_obj_set_style_pad_all(s_scr, 0, 0);
+    lv_obj_set_style_border_width(s_scr, 0, 0);
+    s_run = true; s_streaming = false; s_have_pal = false; s_wifi_ok = false;
+    s_fps = s_frames = s_bad = 0; s_sock = -1;
+    // WiFi 初始化在 stream_task 内,勿在此处(持 LVGL 锁)做。
+    // 缓冲均按需申请:黑白用静态 s_mono,彩色帧首见时再取 57.6KB 索引帧。
+    if (!usb_serial_jtag_is_driver_installed()) {
+        usb_serial_jtag_driver_config_t cfg = {
+            .tx_buffer_size = 256,
+            .rx_buffer_size = 8 * 1024,
+        };
+        usb_serial_jtag_driver_install(&cfg);
+    }
+    xTaskCreate(stream_task, "stream", 4096, NULL, 5, &s_task);
+    lv_screen_load(s_scr);
+}
+
+void demo_stream_exit(void) {
+    s_run = false;
+    if (s_sock >= 0) { close(s_sock); s_sock = -1; }
+    vTaskDelay(pdMS_TO_TICKS(100));   // 等 stream_task 退出再用缓冲
+    if (s_idx) { heap_caps_free(s_idx); s_idx = NULL; }
+    if (s_chunk) { heap_caps_free(s_chunk); s_chunk = NULL; }
+    if (s_scr) { lv_obj_delete(s_scr); s_scr = NULL; }
+    s_streaming = false;
+}
+
+void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
+    if (ev == BSP_BTN_CLICK) {
+        ESP_LOGI("stream", "key: %s pal%c fps=%d frames=%d bad=%d",
+                 s_streaming ? "LIVE" : "wait", s_have_pal ? 'Y' : 'N',
+                 s_fps, s_frames, s_bad);
+    }
+}

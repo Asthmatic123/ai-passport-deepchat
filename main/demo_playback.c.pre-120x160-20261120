@@ -1,0 +1,195 @@
+// main/demo_playback.c —— 本地轮播(推流空闲时自动接管)。
+// 片源:flash 内嵌 438 帧 120×120 JPEG(playback_frames.bin,CMake EMBED_FILES),
+// tjpgd(LVGL 自带,ChaN 许可头保留)流式解码 → 一条 MCU 行攒满 → v2 同款
+// 「整宽单行一次 draw、只写偶数屏行」落屏——与推流观感一致,不占画布不抢堆。
+#include "demo.h"
+#include "bsp_display.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "esp_lcd_panel_ops.h"
+#include <string.h>
+#include <stdbool.h>
+
+extern const unsigned char playback_frames_start[] asm("_binary_playback_frames_bin_start");
+extern const unsigned char playback_frames_end[]   asm("_binary_playback_frames_bin_end");
+
+#include "tjpgd/tjpgd.h"   // vendored 自 LVGL(ChaN tjpgd R0.03,许可头保留)
+#include "lvgl.h"         // 仅为取 16px CJK 字模渲染 UI 文字层(爵爷 2026-11-20 分层令)
+
+#define PB_W 120
+#define PB_FPS 15
+#define PB_POOL 4096                      // lv_tjpgd 同款工作区规格
+
+static uint8_t s_pool[PB_POOL];           // tjpgd 表+MCU 工作区
+static uint8_t s_strip[PB_W * 16 * 3];   // 一条 MCU 行(最多 16 行 RGB888,5.76KB)
+static uint16_t s_row16[PB_W * 2];       // 整屏行(240px,横向2倍)
+static int s_frame = -1;                 // -1 = 尚未起播,下一 tick 从 0 起
+static int s_band = 0;                   // 当前攒条带的首行 y
+static int s_band_h = 16;                // 条带行高(jd_prepare 后按 MCU 实高修正)
+static int64_t s_next_us;
+static esp_lcd_panel_handle_t s_panel;
+
+// —— UI 叠加层(爵爷 2026-11-20 令:全屏立绘打底,侧边按钮,文字叠其上) ——
+// 同管线行合成:立绘行写完 s_row16 后覆写 UI 像素,单写者不添线程,零堆占用。
+// 坐标皆 120 宽逻辑系(与立绘同随 2 倍放大上屏)。
+static uint8_t s_uicv[22 * 120];       // 顶部文字带 2.6KB:A4 索引 0..15,预填 1=暗灰底条;20px 字须 22 行
+static bool s_ui_ready;
+
+static void pb_ui_init(void) {         // 文字带字模一次性预渲染(与 ds_page_blit 同法)
+    extern const lv_font_t yumenBold20;   // 爵爷 2026-11-20 令:换粗体20px/bpp4
+    const lv_font_t *ft = &yumenBold20;
+    memset(s_uicv, 1, sizeof(s_uicv));               // 暗灰底条压住立绘,提字可读
+    const char *p = "立绘·分层";   // 粗体20px,5字100px 合120逻辑宽
+    int x = 4;
+    while (*p && x < 116) {   // 7字×20px=140 放120宽:改字数见下
+        uint32_t cp = (const unsigned char)*p++;
+        if (cp >= 0xE0) {
+            if (cp >= 0xF0 && p[0] && p[1] && p[2]) {
+                cp = ((cp & 7) << 18) | ((uint32_t)(p[0] & 0x3F) << 12) |
+                     ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+                p += 3;
+            } else if (p[0]) {
+                cp = ((cp & 0xF) << 12) | ((uint32_t)(p[0] & 0x3F) << 6) | (p[1] & 0x3F);
+                p += 2;
+            }
+        } else if (cp >= 0xC0 && p[0]) {
+            cp = ((cp & 0x1F) << 6) | (*p++ & 0x3F);
+        }
+        lv_font_glyph_dsc_t g = {0};
+        if (!lv_font_get_glyph_dsc(ft, &g, cp, 0) || g.is_placeholder) { x += 16; continue; }
+
+        // 2026-11-20 真修:raw 位图正门是 lv_font_get_glyph_static_bitmap;
+        // lv_font_get_glyph_bitmap 内部必清 raw 位、走画布路,传 NULL 即 0x10 Load fault
+        const uint8_t *bm = (const uint8_t *)lv_font_get_glyph_static_bitmap(&g);
+        if (bm && g.format == LV_FONT_GLYPH_FORMAT_A4) {   // 粗体20/bpp4:A4
+            int by = (22 - (int)g.box_h) / 2;     // 22 行带内垂直居中
+            for (int gy = 0; gy < g.box_h; gy++) {
+                int py = by + gy;
+                if (py < 0 || py >= 22) continue;
+                for (int gx = 0; gx < g.box_w; gx++) {
+                    int px = x + g.ofs_x + gx;
+                    if (px < 0 || px >= 120) continue;
+                    uint32_t bit = (uint32_t)(gy * g.box_w + gx) * 4;   // 4bit/px,高半字节先
+                    int val = (bm[bit >> 3] >> (4 - (bit & 7))) & 0xF;
+                    if (val) s_uicv[py * 120 + px] = (uint8_t)val;
+                }
+            }
+        }
+        x += g.adv_w >> 4;                                // adv_w 为 1/16 像素
+    }
+    s_ui_ready = true;
+}
+
+// 行合成:立绘行已就位,UI 像素覆写其上(天然层级:按钮/文字在上,立绘打底)
+static void pb_ui_overlay(int ly, uint16_t *row16) {
+    static uint16_t gray16[16];                 // A4 16级灰线性表,首用懒建
+    if (!gray16[15]) for (int i = 0; i < 16; i++) {
+        int v = i * 255 / 15;
+        gray16[i] = __builtin_bswap16((uint16_t)(((v * 31 / 255) << 11) |
+                                                 ((v * 63 / 255) << 5) | (v * 31 / 255)));
+    }
+    const uint16_t *gray = gray16;
+    (void)0;
+    if (ly < 22) {                                       // 文字带整条覆写(含暗灰底)
+        for (int lx = 0; lx < 120; lx++) {
+            uint16_t v = gray[s_uicv[ly * 120 + lx]];
+            row16[2 * lx] = v; row16[2 * lx + 1] = v;
+        }
+    }
+    for (int i = 0; i < 3; i++) {                        // 侧边三按钮(逻辑 x96..119=屏 x192..239)
+        int top = 20 + i * 32, bot = top + 23;           // 框 y:20..43/52..75/84..107,白边 1 逻辑px
+        if (ly < top || ly > bot) continue;
+        for (int lx = 96; lx <= 119; lx++) {
+            bool edge = (ly == top || ly == bot || lx == 96 || lx == 119);
+            uint16_t v = edge ? __builtin_bswap16(0xFFFF) : 0;
+            row16[2 * lx] = v; row16[2 * lx + 1] = v;
+        }
+    }
+}
+
+typedef struct { const uint8_t *p, *end; } pb_src_t;
+
+static size_t pb_infunc(JDEC *jd, uint8_t *buf, size_t nbyte) {
+    pb_src_t *s = jd->device;
+    size_t n = (size_t)(s->end - s->p);
+    if (n > nbyte) n = nbyte;
+    if (buf) memcpy(buf, s->p, n);
+    s->p += n;
+    return n;
+}
+
+// 一条 MCU 行攒满 → 逐行落屏(与推流 h==8 同款:整宽、单行一次调用、只写偶数屏行)
+static void pb_flush_band(int rows) {
+    for (int y = 0; y < rows; y++) {
+        const uint8_t *src = s_strip + (size_t)y * PB_W * 3;
+        for (int x = 0; x < PB_W; x++) {
+            // tjpgd JD_FORMAT 0 输出字节序是 B,G,R:R 取 +2、B 取 +0(原反读致红蓝互换)
+            // RGB565 最近值取整((v*max+127)>>8),取代砍低位,每通道色偏减半
+            uint16_t r5 = (uint16_t)(((uint32_t)src[x * 3 + 2] * 31 + 127) >> 8);
+            uint16_t g6 = (uint16_t)(((uint32_t)src[x * 3 + 1] * 63 + 127) >> 8);
+            uint16_t b5 = (uint16_t)(((uint32_t)src[x * 3] * 31 + 127) >> 8);
+            uint16_t v = __builtin_bswap16((uint16_t)((r5 << 11) | (g6 << 5) | b5));
+            s_row16[2 * x] = v; s_row16[2 * x + 1] = v;
+        }
+        pb_ui_overlay(s_band + y, s_row16);   // UI 层覆写:先立绘后 UI,层级天然成立
+        esp_lcd_panel_draw_bitmap(s_panel, 0, 2 * (s_band + y),
+                                  PB_W * 2, 2 * (s_band + y) + 1, s_row16);
+    }
+}
+
+static int pb_outfunc(JDEC *jd, void *bitmap, JRECT *rect) {
+    int w = rect->right - rect->left + 1;
+    for (int y = rect->top; y <= rect->bottom; y++)
+        memcpy(s_strip + (size_t)(y - s_band) * PB_W * 3 + (size_t)rect->left * 3,
+               (uint8_t *)bitmap + (size_t)(y - rect->top) * w * 3, (size_t)w * 3);
+    if (rect->right == (int)jd->width - 1) {   // 一整行 MCU 攒满才 flush(逐 16×16 回调,按行末列判)
+        pb_flush_band(rect->bottom - s_band + 1);
+        s_band = rect->bottom + 1;
+    }
+    return 1;   // 继续解码
+}
+
+void demo_playback_reset(void) { s_frame = -1; }
+
+// 由 stream_task 在推流空闲时喂:15fps 节拍,到点解一帧画一帧,不到点立刻返回。
+// 返回 true = 本 tick 确实画了片(调用方据此向 PC 要全帧重同步)。
+bool demo_playback_tick(void) {
+    int64_t now = esp_timer_get_time();
+    if (s_frame < 0) { s_frame = 0; s_next_us = now; }   // 起播:首帧立刻画
+    if (!s_ui_ready) pb_ui_init();                       // 文字带字模一次性预渲染
+    if (now < s_next_us) return false;
+    s_next_us += 1000000 / PB_FPS;
+    if (now - s_next_us > 3000000) s_next_us = now;   // 长时间没喂:重新对表,免赶帧
+
+    const uint8_t *blob = playback_frames_start;
+    size_t size = (size_t)(playback_frames_end - playback_frames_start);
+    if (size < 16 || memcmp(blob, "FPLY", 4) != 0) return false;
+    unsigned frames = blob[6] | (blob[7] << 8);          // 头:FPLY|u16 版本|u16 帧数|u32 总长
+    if (!frames || frames > 10000) return false;
+    if ((size_t)s_frame >= frames) s_frame = 0;
+    const uint32_t *offs = (const uint32_t *)(blob + 12);
+    size_t off0 = offs[s_frame], off1 = offs[s_frame + 1];
+    if (off1 <= off0 || off1 > size) return false;
+
+    if (!s_panel) s_panel = bsp_display_panel();
+    if (!s_panel) return false;
+    if (!bsp_lvgl_lock(200)) return false;
+    int64_t d0 = esp_timer_get_time();
+    pb_src_t src = { .p = blob + off0, .end = blob + off1 };
+    JDEC jd;
+    JRESULT r = jd_prepare(&jd, pb_infunc, s_pool, sizeof(s_pool), &src);
+    bool ok = false;
+    if (r == JDR_OK) {
+        s_band = 0;
+        s_band_h = jd.msy * 8;                    // MCU 实高(4:2:0=16, 4:4:4=8)
+        if (jd.width == PB_W && jd.height == PB_W) {
+            r = jd_decomp(&jd, pb_outfunc, 0);
+            ok = (r == JDR_OK);
+        }
+    }
+    if (ok && (s_frame % 60) == 0)
+        ESP_LOGI("play", "frame=%d dec=%lldms", s_frame, (esp_timer_get_time() - d0) / 1000);
+    bsp_lvgl_unlock();
+    if (ok) s_frame++;
+    return ok;
+}

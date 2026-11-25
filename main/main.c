@@ -16,6 +16,7 @@
 #include "ui_pixel.h"
 #include "lvgl.h"
 #include "esp_log.h"
+#include <string.h>
 #include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -27,6 +28,10 @@ static const char *TAG = "main";
 static const demo_entry_t DEMOS[] = {
     { .name = "Display", .enter = demo_display_enter, .exit = demo_display_exit,
       .key = demo_display_key },
+    { .name = "Pixel", .enter = demo_pixel_enter, .exit = demo_pixel_exit,
+      .key = demo_pixel_key },
+    { .name = "Stream", .enter = demo_stream_enter, .exit = demo_stream_exit,
+      .key = demo_stream_key },
     { .name = "Button", .enter = demo_button_enter, .exit = demo_button_exit,
       .key = demo_button_key },
     { .name = "Audio", .enter = demo_audio_enter, .exit = demo_audio_exit,
@@ -104,9 +109,20 @@ static demo_nav_input_t navigation_input(bsp_btn_t btn, bsp_btn_ev_t event) {
 }
 
 static void process_input(const input_event_t *input) {
+    ESP_LOGI(TAG, "input btn=%d ev=%d active=%d", (int)input->btn, (int)input->event, s_navigation.active);
     demo_nav_input_t nav_input = navigation_input(input->btn, input->event);
 
     if (s_navigation.active >= 0) {
+        // B 案(爵爷 2026-11-20 准):Stream 页长按 OK=挂断会话,不退页——
+        // 导航层默认把长按 OK 映射成退页,须在分发处先拦给页面按键
+        if (input->btn == BSP_BTN_OK && input->event == BSP_BTN_LONG &&
+            strcmp(DEMOS[s_navigation.active].name, "Stream") == 0) {
+            if (bsp_lvgl_lock(500)) {          // 页面 key 里会动 LVGL,须持锁
+                DEMOS[s_navigation.active].key(input->btn, input->event);
+                bsp_lvgl_unlock();
+            } else ESP_LOGW(TAG, "input: lvgl lock 500ms 超时,本键丢弃");
+            return;
+        }
         demo_nav_result_t result = demo_navigation_handle(&s_navigation, nav_input, true);
         const demo_entry_t *demo = &DEMOS[result.index];
         if (result.action == DEMO_NAV_ACTION_EXIT) {
@@ -121,7 +137,10 @@ static void process_input(const input_event_t *input) {
             enter_menu();
             bsp_lvgl_unlock();
         } else if (result.action == DEMO_NAV_ACTION_FORWARD) {
-            demo->key(input->btn, input->event);
+            if (bsp_lvgl_lock(500)) {          // 页面 key 里会动 LVGL,须持锁
+                demo->key(input->btn, input->event);
+                bsp_lvgl_unlock();
+            }
         }
         return;
     }
@@ -269,7 +288,8 @@ void app_main(void) {
     s_ok[6] = true;
 
     if (bsp_lvgl_lock(1000)) {
-        enter_menu();
+        demo_stream_enter();        // 开机直进推流页(爵爷定稿:自动推流)
+        s_navigation.active = 2;    // DEMOS[2]=Stream:标记已激活,按键才路由到 demo_stream_key
         bsp_lvgl_unlock();
         s_input_ready = true;
     }

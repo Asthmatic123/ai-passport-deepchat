@@ -1,0 +1,564 @@
+// main/deepseek.c —— DeepSeek 直连轮次语音:录音(→flash pcm 分区)→ASR→chat→TTS(24k PCM 流)。
+// 先例:鲸语同硬件 bin 为 PTT 轮次制(PWR hold 800ms -> ASR start),本功能同制。
+// 堆红线(C3 无 PSRAM):上云前查 free 堆,不足 32KB 报错弃本轮,不死机。
+// shortcut: 每请求独立 init/cleanup(共 3 次 TLS 握手),不做 keep-alive 复用;
+//           每轮多 ~2-3s,若实测延迟不可忍再改单连接复用。
+#include "deepseek.h"
+#include "esp_http_client.h"
+#include "esp_crt_bundle.h"
+#include "esp_partition.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/stream_buffer.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include <stdio.h>
+#include <string.h>
+
+#define DS_HOST       "api.deepseek.com"
+#define DS_URL_ASR    "https://" DS_HOST "/v1/tools/asr"
+#define DS_URL_CHAT   "https://" DS_HOST "/v1/chat/completions"
+#define DS_URL_TTS    "https://" DS_HOST "/v1/tools/tts"
+#define DS_SR         16000                 // mic 采样率(ASR 收 16k WAV)
+#define DS_HEAP_GUARD 32768                 // HTTPS 前堆护栏
+#define DS_RESP_CAP   4096                  // ASR/chat 响应缓冲(web 工具的 server_tool_calls 块在前,content 在后,需大口)
+#define DS_READ_CAP   4096                  // multipart 上传 flash 读块(堆上临时)
+#define DS_PLAY_BUF   6144                  // TTS StreamBuffer(128ms@24k)
+#define DS_TEXT_CAP   1024                  // ASR/回复文本上限(超长截断)
+#define DS_TTS_CHUNK  2048                  // TTS 响应体读块(ds_task 栈上)
+
+static const char *TAG = "ds";
+static SemaphoreHandle_t s_mtx;            // 状态/录音指针互斥(key/audio/ds 三方)
+static volatile ds_state_t s_state = DS_IDLE;
+static volatile bool s_abort;
+static const esp_partition_t *s_part;        // "pcm" data 分区(录音缓冲)
+static size_t s_rec_off, s_rec_len, s_erased_to;
+static size_t s_rec_max;                   // = min(MAX_REC_S*DS_SR*2, 分区大小)
+static StreamBufferHandle_t s_play;
+static char s_auth[96];                    // "Bearer <key>"
+static bool s_inited;
+
+// ── 会话历史(B 案,爵爷 2026-11-20 准):存 pcm 分区末 16KB,追加式日志;
+// 请求只带最近 DS_HIST_MAX_MSG 条(=10 轮一问一答)。满则整段重开。
+// shortcut: 不做环形压缩,region 满(~40+轮)整段重开;升级点=环形搬迁。
+#define DS_HIST_SIZE    0x4000
+#define DS_HIST_MAX_MSG 20
+#define DS_HIST_TXT_MAX 256               // 单条入史截断(屏显全文不受影响)
+static volatile bool s_session;           // 会话中:答完自动续录,长按 OK 挂断
+static size_t s_hist_len;
+
+extern void stream_set_paused(bool p);      // demo_stream.c:推流暂停开关
+extern bool demo_stream_ds_heap(bool release);   // demo_stream.c:DS 上云期堆腾挪(释/复 s_chunk)
+// demo_stream.c 提供:0=状态行 1=爵爷字幕 2=鱼鱼字幕
+extern void demo_stream_ds_notify(int kind, const char *txt);
+
+static void lock(void) { xSemaphoreTake(s_mtx, portMAX_DELAY); }
+static void unlock(void) { xSemaphoreGive(s_mtx); }
+
+static void session_hist_reset(void) {     // 会话起头:一次性擦 16KB,之后纯追加(零擦写)
+    if (!s_part) return;
+    if (esp_partition_erase_range(s_part, s_part->size - DS_HIST_SIZE,
+                                  DS_HIST_SIZE) != ESP_OK) {
+        ESP_LOGW(TAG, "hist erase fail");
+    }
+    s_hist_len = 0;
+}
+
+static void hist_append(uint8_t role, const char *txt) {   // role: 0=爵爷 1=鱼鱼
+    if (!s_part) return;
+    size_t len = strlen(txt);
+    if (len > DS_HIST_TXT_MAX) len = DS_HIST_TXT_MAX;
+    if (s_hist_len + 3 + len > DS_HIST_SIZE) {
+        ESP_LOGW(TAG, "hist full, 重开(约40+轮一次)");
+        session_hist_reset();
+    }
+    uint8_t hdr[3] = { (uint8_t)(len & 0xFF), (uint8_t)(len >> 8), role };
+    if (esp_partition_write(s_part, s_part->size - DS_HIST_SIZE + s_hist_len,
+                            hdr, 3) != ESP_OK ||
+        esp_partition_write(s_part, s_part->size - DS_HIST_SIZE + s_hist_len + 3,
+                            txt, len) != ESP_OK) {
+        ESP_LOGW(TAG, "hist write fail");
+        return;
+    }
+    s_hist_len += 3 + len;
+}
+
+static void turn_end(const char *status) {  // 统一收尾(正常/中止共用)
+    // 先置 IDLE 再删播放缓冲:audio_task 下一轮(≤20ms)即不再触碰 s_play
+    s_state = DS_IDLE;
+    vTaskDelay(pdMS_TO_TICKS(50));
+    if (s_play) { vStreamBufferDelete(s_play); s_play = NULL; }
+    demo_stream_ds_heap(false);             // 复原推流缓冲须在解暂停之前(rgb 模式不依赖,失败也不死)
+    // 爵爷 2026-11-20 令:不再自动续录——答完即回「对话」,按 OK 才录下一轮(会话记忆保留至长按挂断)
+    stream_set_paused(false);
+    if (status && *status) demo_stream_ds_notify(0, status);
+    else demo_stream_ds_notify(0, "");
+    ESP_LOGI(TAG, "turn end free=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+}
+
+static void fail(const char *why) {
+    ESP_LOGW(TAG, "turn fail: %s free=%u", why,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    turn_end(why);
+}
+
+ds_state_t ds_state(void) { return s_state; }
+
+bool ds_ready(void) {
+    if (!s_inited) {
+        s_inited = true;
+        s_mtx = xSemaphoreCreateMutex();
+        s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                          ESP_PARTITION_SUBTYPE_ANY, "pcm");
+        if (strlen(CONFIG_DEEPSEEK_API_KEY) > 0 && s_part) {
+            snprintf(s_auth, sizeof(s_auth), "Bearer %s", CONFIG_DEEPSEEK_API_KEY);
+            size_t cap = (size_t)CONFIG_DEEPSEEK_MAX_REC_S * DS_SR * 2;
+            s_rec_max = (cap < s_part->size) ? cap : s_part->size;
+            ESP_LOGI(TAG, "ready: pcm part %zuKB, cap %zus", s_part->size / 1024, s_rec_max / (DS_SR * 2));
+        } else if (!s_part) {
+            ESP_LOGW(TAG, "pcm partition missing, feature off");
+        }
+    }
+    return s_auth[0] != 0 && s_part != NULL;
+}
+
+// ── 录音:audio_task 每 40ms 喂一块;写前按需擦 4KB 段 ──
+bool ds_feed_mic(const int16_t *pcm, size_t bytes) {
+    if (s_state != DS_REC || !s_part) return false;
+    lock();
+    if (s_state != DS_REC) { unlock(); return false; }   // 与 turn_stop/abort 竞态兜底
+    if (s_rec_off + bytes > s_rec_max) { unlock(); ds_turn_stop(); return false; }
+    // 擦除领先写指针:跨界写之前把涉及的 4KB 段擦好(erase ~45ms < I2S DMA 垫 90ms)
+    size_t end = s_rec_off + bytes;
+    while (s_erased_to < ((end + 4095) & ~4095UL) && s_erased_to < s_part->size) {
+        if (esp_partition_erase_range(s_part, s_erased_to, 4096) != ESP_OK) {
+            unlock(); fail("录音写flash失败"); return false;
+        }
+        s_erased_to += 4096;
+    }
+    if (esp_partition_write(s_part, s_rec_off, pcm, bytes) != ESP_OK) {
+        unlock(); fail("录音写flash失败"); return false;
+    }
+    s_rec_off += bytes;
+    s_rec_len = s_rec_off;
+    bool full = (s_rec_off >= s_rec_max);
+    unlock();
+    if (full) ds_turn_stop();               // 录满自动上云
+    static int s_feed_cnt;
+    if (++s_feed_cnt >= 50) {                // ~2s 一行:证明录音通路活着
+        s_feed_cnt = 0;
+        ESP_LOGI(TAG, "rec off=%u free=%u", (unsigned)s_rec_off,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    }
+    return true;
+}
+
+size_t ds_play_drain(uint8_t *dst, size_t cap) {
+    if (s_state != DS_PLAY || !s_play) return 0;
+    return xStreamBufferReceive(s_play, dst, cap, 0);
+}
+
+void ds_turn_start(void) {
+    if (!ds_ready()) { demo_stream_ds_notify(0, "DeepSeek未配置key"); return; }
+    lock();
+    if (s_state != DS_IDLE) { unlock(); return; }
+    s_rec_off = s_rec_len = s_erased_to = 0;
+    s_abort = false;
+    s_state = DS_REC;
+    unlock();
+    stream_set_paused(true);                // 让 WiFi/CPU 给语音链路
+    demo_stream_ds_notify(0, "按住说话,松手发送(长按挂断)");
+    ESP_LOGI(TAG, "rec start free=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+}
+
+void ds_turn_stop(void);                    // 前向:下面 ds_task 原型要用
+
+bool ds_session_active(void) { return s_session; }
+
+// 全页浏览(爵爷 2026-11-20 定):把 flash 会话史拼成「爵:/鱼:」折行文本。
+// 折行按显示宽:半角记 1、全角记 2,行宽 26 单位(≈13 个汉字,留边)。
+int ds_hist_doc(char *buf, size_t cap) {
+    if (!buf || cap < 64) return -1;
+    buf[0] = 0;
+    if (!s_part || s_hist_len == 0) {
+        snprintf(buf, cap, "会话还没有内容。\n按住 OK 说话开始。");
+        return (int)strlen(buf);
+    }
+    size_t off = 0;
+    size_t pos = 0;
+    while (pos + 3 <= s_hist_len && off < cap - 64) {
+        uint8_t hdr[3];
+        if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + pos,
+                               hdr, 3) != ESP_OK) break;
+        size_t rl = hdr[0] | ((size_t)hdr[1] << 8);
+        if (rl > DS_HIST_TXT_MAX || pos + 3 + rl > s_hist_len) break;
+        char txt[DS_HIST_TXT_MAX + 1];
+        if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + pos + 3,
+                               txt, rl) != ESP_OK) break;
+        txt[rl] = 0;
+        const char *pre = hdr[2] ? "\n鱼:" : "\n爵:";
+        int w = snprintf(buf + off, cap - off, "%s", pre);
+        if (w > 0) off += (size_t)w;
+        int width = 0;                       // 当前行宽(前缀已占 2~3)
+        for (size_t i = 0; i < rl && off < cap - 8; i++) {
+            unsigned char c = (unsigned char)txt[i];
+            int cw = (c < 0x80) ? 1 : 2;     // 粗粒度:全角按 2
+            if (width + cw > 26) {
+                if (off < cap - 2) buf[off++] = '\n';
+                width = 0;
+            }
+            buf[off++] = txt[i];
+            width += cw;
+            if (c >= 0x80) i += (c >= 0xE0) ? ((c >= 0xF0) ? 3 : 2) : 1;  // 跳过 UTF-8 续字节
+        }
+        pos += 3 + rl;
+    }
+    buf[off] = 0;
+    return (int)off;
+}
+
+void ds_hangup(void) {                      // 长按 OK(B 案):挂断会话,清上下文
+    if (!s_session && ds_state() == DS_IDLE) return;
+    s_session = false;
+    s_abort = true;
+    if (ds_state() == DS_REC) {
+        lock();
+        if (s_state == DS_REC) s_state = DS_IDLE;
+        unlock();
+        stream_set_paused(false);
+        demo_stream_ds_notify(0, "已挂断,按住说话开新会话");
+        ESP_LOGI(TAG, "session 挂断(REC 中)");
+        return;
+    }
+    // THINK/PLAY:等 ds_task 看 abort 自行收尾(最多 2s)
+    for (int i = 0; i < 20 && ds_state() != DS_IDLE; i++) vTaskDelay(pdMS_TO_TICKS(100));
+    demo_stream_ds_notify(0, "已挂断,按住说话开新会话");
+    ESP_LOGI(TAG, "session 挂断");
+}
+
+void ds_turn_abort(void) {
+    if (s_state == DS_IDLE) return;
+    s_abort = true;
+    if (s_state == DS_REC) {
+        lock();
+        if (s_state == DS_REC) s_state = DS_IDLE;
+        unlock();
+        stream_set_paused(false);
+        demo_stream_ds_notify(0, "");
+        return;
+    }
+    // THINK/PLAY:等 ds_task 自己收尾(最多 2s;播放中它看 abort 早退)
+    for (int i = 0; i < 20 && s_state != DS_IDLE; i++) vTaskDelay(pdMS_TO_TICKS(100));
+}
+
+// ── HTTP 小件 ──
+static esp_http_client_handle_t http_open(const char *url, const char *ctype,
+                                          int content_len, int timeout_ms) {
+    esp_http_client_config_t cfg = {
+        .url = url,
+        .method = HTTP_METHOD_POST,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .timeout_ms = timeout_ms,
+        .buffer_size = 2048,
+        .buffer_size_tx = 1024,
+    };
+    esp_http_client_handle_t h = esp_http_client_init(&cfg);
+    if (!h) return NULL;
+    esp_http_client_set_header(h, "Authorization", s_auth);
+    esp_http_client_set_header(h, "Content-Type", ctype);
+    if (esp_http_client_open(h, content_len) != ESP_OK) {
+        esp_http_client_cleanup(h);
+        return NULL;
+    }
+    return h;
+}
+
+static int http_write_all(esp_http_client_handle_t h, const void *buf, size_t len) {
+    const uint8_t *p = buf; size_t off = 0;
+    while (off < len) {
+        int n = esp_http_client_write(h, (const char *)p + off, len - off);
+        if (n <= 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+// 收响应到 resp(≤cap-1,补 0)。返回 HTTP 状态码;负数=传输失败。
+// 非 200 也收 body 并打日志:DeepSeek 的 400 带原因,丢了它就是瞎子。
+static int http_read_resp(esp_http_client_handle_t h, char *resp, size_t cap) {
+    if (esp_http_client_fetch_headers(h) < 0) { esp_http_client_cleanup(h); return -1; }
+    int code = esp_http_client_get_status_code(h);
+    size_t off = 0;
+    while (off < cap - 1) {
+        int n = esp_http_client_read(h, resp + off, cap - 1 - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    resp[off] = 0;
+    if (code != 200)
+        ESP_LOGW(TAG, "HTTP %d body: %.160s", code, resp);
+    esp_http_client_cleanup(h);
+    return code;
+}
+
+// ── JSON 小件(只取/只造本链路要的,不引解析库) ──
+static void put32(uint8_t *p, uint32_t v) { p[0]=v; p[1]=v>>8; p[2]=v>>16; p[3]=v>>24; }
+static void put16(uint8_t *p, uint16_t v) { p[0]=v; p[1]=v>>8; }
+static void wav_hdr(uint8_t *h, uint32_t data, uint32_t sr) {
+    memcpy(h, "RIFF", 4); put32(h+4, 36+data); memcpy(h+8, "WAVE", 4);
+    memcpy(h+12, "fmt ", 4); put32(h+16, 16); put16(h+20, 1); put16(h+22, 1);
+    put32(h+24, sr); put32(h+28, sr*2); put16(h+32, 2); put16(h+34, 16);
+    memcpy(h+36, "data", 4); put32(h+40, data);
+}
+
+static size_t json_escape(const char *in, char *out, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; in[i] && o + 6 < cap; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '"' || c == '\\') { out[o++]='\\'; out[o++]=c; }
+        else if (c == '\n') { out[o++]='\\'; out[o++]='n'; }
+        else if (c == '\r') { out[o++]='\\'; out[o++]='r'; }
+        else if (c == '\t') { out[o++]='\\'; out[o++]='t'; }
+        else if (c < 0x20) o += (size_t)sprintf(out + o, "\\u%04x", c);
+        else out[o++] = c;                   // 中文按原生 UTF-8 直传
+    }
+    out[o] = 0;
+    return o;
+}
+
+// shortcut: \uXXXX 不解码(正文中文实为原生 UTF-8,鲜见 \u);遇到置'?'。
+static bool json_get_str(const char *js, const char *key, char *out, size_t cap) {
+    char pat[40];
+    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
+    const char *p = strstr(js, pat);
+    if (!p) return false;
+    p += strlen(pat);
+    size_t o = 0;
+    while (*p && *p != '"' && o + 4 < cap) {
+        if (*p == '\\') {
+            p++;
+            switch (*p) {
+            case 'n': out[o++]='\n'; break;
+            case 'r': out[o++]='\r'; break;
+            case 't': out[o++]='\t'; break;
+            case 'b': case 'f': out[o++]=' '; break;
+            case 'u': if (p[1] && p[2] && p[3] && p[4]) p += 4; out[o++]='?'; break;
+            default:  out[o++]=*p;         // \" \\ \/
+            }
+            p++;
+        } else {
+            out[o++] = *p++;
+        }
+    }
+    out[o] = 0;
+    return *p == '"';
+}
+
+// ── ASR:multipart 流式上传 flash 里的 PCM(不整读进内存) ──
+static int ds_asr(char *resp, uint8_t *rd) {
+    static const char pre[]  = "--dsb\r\nContent-Disposition: form-data; "
+                               "name=\"file\"; filename=\"u.wav\"\r\n"
+                               "Content-Type: audio/wav\r\n\r\n";
+    static const char post[] = "\r\n--dsb--\r\n";
+    uint8_t wav[44];
+    wav_hdr(wav, (uint32_t)s_rec_len, DS_SR);
+    int total = (int)(sizeof(pre)-1 + sizeof(wav) + s_rec_len + sizeof(post)-1);
+    esp_http_client_handle_t h = http_open(DS_URL_ASR,
+        "multipart/form-data; boundary=dsb", total, 60000);
+    if (!h) return -1;
+    if (http_write_all(h, pre, sizeof(pre)-1) ||
+        http_write_all(h, wav, sizeof(wav))) { esp_http_client_cleanup(h); return -1; }
+    for (size_t off = 0; off < s_rec_len; off += DS_READ_CAP) {
+        size_t n = (s_rec_len - off < DS_READ_CAP) ? s_rec_len - off : DS_READ_CAP;
+        if (esp_partition_read(s_part, off, rd, n) != ESP_OK ||
+            http_write_all(h, rd, n)) { esp_http_client_cleanup(h); return -1; }
+        vTaskDelay(pdMS_TO_TICKS(1));       // 让路 WiFi/TLS,免长写饿死低优先任务
+    }
+    if (http_write_all(h, post, sizeof(post)-1)) { esp_http_client_cleanup(h); return -1; }
+    return http_read_resp(h, resp, DS_RESP_CAP);
+}
+
+static int ds_chat(const char *user, char *resp) {
+    // 爵爷定案(2026-11-19):deepseek-flash + 声明 deepseek_web_search 为基础配置——
+    // 服务端工具,搜索抓取全在 DeepSeek 服务器跑,板端零实现;答不了的问题它自己上网查。
+    // 炼器自断(爵爷授权):固定人设——短口语答话,利 TTS 播报与玩具手感;系统提示恒定,KV 缓存命中率高。
+    // B 案(2026-11-20):messages 带 flash 会话史最近 20 条(10 轮),无状态接口客户端重传。
+    static const char sys[] =
+        "你是鱼门玩具鱼鱼。回答用简短口语,一般不超过60字,不用列表不用书面语,"
+        "适合直接念出来。联网搜索仅在需要时用。记得会话里说过的内容。";
+    size_t cap = DS_TEXT_CAP * 2 + 6144;
+    char *body = malloc(cap);
+    if (!body) return -1;
+    int off = snprintf(body, cap,
+        "{\"model\":\"%s\",\"messages\":[{\"role\":\"system\",\"content\":\"%s\"}",
+        CONFIG_DEEPSEEK_MODEL, sys);
+    if (s_part && s_hist_len > 0) {
+        // 走一遍日志,环形记录每条偏移,只回放最近 DS_HIST_MAX_MSG 条
+        size_t ring[DS_HIST_MAX_MSG]; int rc = 0;
+        size_t pos = 0;
+        while (pos + 3 <= s_hist_len) {
+            uint8_t hdr[3];
+            if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + pos,
+                                   hdr, 3) != ESP_OK) break;
+            size_t rl = hdr[0] | ((size_t)hdr[1] << 8);
+            if (rl > DS_HIST_TXT_MAX || pos + 3 + rl > s_hist_len) break;
+            ring[rc % DS_HIST_MAX_MSG] = pos;
+            rc++; pos += 3 + rl;
+        }
+        int n0 = (rc > DS_HIST_MAX_MSG) ? rc - DS_HIST_MAX_MSG : 0;
+        for (int i = n0; i < rc && off > 0 && (size_t)off < cap - 700; i++) {
+            size_t rp = ring[i % DS_HIST_MAX_MSG];
+            uint8_t hdr[3];
+            if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + rp,
+                                   hdr, 3) != ESP_OK) break;
+            size_t rl = hdr[0] | ((size_t)hdr[1] << 8);
+            char txt[DS_HIST_TXT_MAX + 1], esc[DS_HIST_TXT_MAX * 2 + 8];
+            if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + rp + 3,
+                                   txt, rl) != ESP_OK) break;
+            txt[rl] = 0;
+            json_escape(txt, esc, sizeof(esc));
+            off += snprintf(body + off, cap - (size_t)off,
+                ",{\"role\":\"%s\",\"content\":\"%s\"}",
+                hdr[2] ? "assistant" : "user", esc);
+        }
+    }
+    {
+        char escu[DS_TEXT_CAP * 2];
+        json_escape(user, escu, sizeof(escu));
+#if CONFIG_DEEPSEEK_WEB_SEARCH
+// 2026-11-20 踩坑:此串漏结尾 ']' 会令服务端 400 "expected , or ]"(列位对上,铁证)
+#define DS_TOOLS_JSON ",\"tools\":[{\"type\":\"deepseek_web_search\",\"name\":\"deepseek_web_search\"}]"
+#else
+#define DS_TOOLS_JSON ""
+#endif
+        off += snprintf(body + off, cap - (size_t)off,
+            ",{\"role\":\"user\",\"content\":\"%s\"}],"
+            "\"stream\":false,\"max_tokens\":800%s}",
+            escu, DS_TOOLS_JSON);
+    }
+    // 联网搜索一轮可达数十秒:等待上限放宽到 90s(爵爷已接受等)
+    esp_http_client_handle_t h = http_open(DS_URL_CHAT, "application/json", off, 90000);
+    if (!h) { free(body); return -1; }
+    if (http_write_all(h, body, (size_t)off)) {
+        esp_http_client_cleanup(h); free(body); return -1;
+    }
+    free(body);
+    return http_read_resp(h, resp, DS_RESP_CAP);
+}
+
+// TTS:响应体即 24k/16bit/mono PCM,边收边推给 audio_task
+static int ds_tts_start(const char *reply, esp_http_client_handle_t *out) {
+    char esc[DS_TEXT_CAP * 2];
+    char body[DS_TEXT_CAP * 2 + 96];
+    json_escape(reply, esc, sizeof(esc));
+    int n = snprintf(body, sizeof(body),
+        "{\"text\":\"%s\",\"voice_id\":\"%s\",\"format\":\"pcm\",\"filter_markdown\":true}",
+        esc, CONFIG_DEEPSEEK_VOICE);
+    esp_http_client_handle_t h = http_open(DS_URL_TTS, "application/json", n, 60000);
+    if (!h) return -1;
+    if (http_write_all(h, body, (size_t)n)) { esp_http_client_cleanup(h); return -1; }
+    if (esp_http_client_fetch_headers(h) < 0) { esp_http_client_cleanup(h); return -1; }
+    int code = esp_http_client_get_status_code(h);
+    if (code != 200) { esp_http_client_cleanup(h); return code; }
+    *out = h;
+    return 200;
+}
+
+static void ds_task(void *arg) {
+    (void)arg;
+    char *user = malloc(DS_TEXT_CAP), *reply = malloc(DS_TEXT_CAP);
+    char *resp = malloc(DS_RESP_CAP);
+    uint8_t *rd = malloc(DS_READ_CAP);
+    if (!user || !reply || !resp || !rd) {
+        free(user); free(reply); free(resp); free(rd);
+        fail("内存不足(堆)"); vTaskDelete(NULL); return;
+    }
+    // 录音已毕(THINK):借推流/播片缓冲的堆跑 TLS(爵爷 2026-11-19 准:对话时暂停播片)
+    demo_stream_ds_heap(true);
+    if (heap_caps_get_free_size(MALLOC_CAP_8BIT) < DS_HEAP_GUARD) {
+        fail("内存不足(堆)"); goto out;
+    }
+    // ASR
+    int code = ds_asr(resp, rd);
+    if (s_abort) goto done;
+    if (code != 200 || !json_get_str(resp, "text", user, DS_TEXT_CAP)) {
+        char m[48]; snprintf(m, sizeof(m), "识别失败(%d)", code);
+        fail(m); goto out;
+    }
+    demo_stream_ds_notify(1, user);         // 爵爷原话上屏(灰)
+    demo_stream_ds_notify(0, "思考中…");
+    // 会话历史:首问开新会话(擦段),此后每轮入史
+    if (!s_session) { session_hist_reset(); s_session = true; }
+    hist_append(0, user);
+    // chat
+    code = ds_chat(user, resp);
+    if (s_abort) goto done;
+    if (code != 200 || !json_get_str(resp, "content", reply, DS_TEXT_CAP)) {
+        char m[48]; snprintf(m, sizeof(m), "对话失败(%d)", code);
+        fail(m); goto out;
+    }
+    demo_stream_ds_notify(2, reply);        // 鱼鱼答话上屏(白)
+    demo_stream_ds_notify(0, "回答中…");
+    hist_append(1, reply);
+    // TTS 流播
+    esp_http_client_handle_t th = NULL;
+    code = ds_tts_start(reply, &th);
+    if (code != 200) {
+        char m[48]; snprintf(m, sizeof(m), "合成失败(%d)", code);
+        fail(m); goto out;
+    }
+    s_play = xStreamBufferCreate(DS_PLAY_BUF, 1);
+    if (!s_play) { esp_http_client_cleanup(th); fail("内存不足(缓冲)"); goto out; }
+    lock();
+    if (s_abort) { unlock(); esp_http_client_cleanup(th); goto done; }
+    s_state = DS_PLAY;
+    unlock();
+    {
+        char tb[DS_TTS_CHUNK];               // 响应体即 PCM,经 streambuf 转交喇叭
+        int n;
+        while ((n = esp_http_client_read(th, tb, sizeof(tb))) > 0) {
+            if (s_abort || s_state != DS_PLAY) break;
+            size_t off = 0;
+            while (off < (size_t)n) {
+                size_t w = xStreamBufferSend(s_play, tb + off, (size_t)n - off,
+                                             pdMS_TO_TICKS(500));
+                if (w == 0) { fail("播放中断"); break; }   // audio_task 不在收(退出页)
+                off += w;
+            }
+            if (s_state != DS_PLAY) break;
+        }
+        esp_http_client_cleanup(th);
+    }
+    if (s_state == DS_PLAY) {               // 等 audio_task 把缓冲播干(上限 90s)
+        int64_t t0 = esp_timer_get_time();
+        while (!s_abort && xStreamBufferBytesAvailable(s_play) > 0 &&
+               esp_timer_get_time() - t0 < 90000000) vTaskDelay(pdMS_TO_TICKS(50));
+    }
+done:
+    if (s_abort) turn_end("");
+    else turn_end("");
+out:
+    free(user); free(reply); free(resp); free(rd);
+    vTaskDelete(NULL);
+}
+
+void ds_turn_stop(void) {
+    lock();
+    if (s_state != DS_REC) { unlock(); return; }
+    s_state = DS_THINK;
+    unlock();
+    ESP_LOGI(TAG, "turn_stop rec_len=%u free=%u",
+             (unsigned)s_rec_len, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    if (s_rec_len < DS_SR / 4) {            // <125ms 视为误触
+        s_state = DS_IDLE;
+        stream_set_paused(false);
+        demo_stream_ds_notify(0, "");
+        return;
+    }
+    demo_stream_ds_notify(0, "识别中…");
+    if (xTaskCreate(ds_task, "ds_cloud", 10240, NULL, 4, NULL) != pdPASS) {
+        fail("上云任务创建失败");
+    }
+}

@@ -140,6 +140,9 @@ static esp_err_t register_callbacks(button_handle_t button, void *index) {
     if (e == ESP_OK) e = iot_button_register_cb(button, BUTTON_DOUBLE_CLICK, NULL, cb_double, index);
     if (e == ESP_OK) e = iot_button_register_cb(button, BUTTON_LONG_PRESS_START, NULL, cb_long, index);
     if (e == ESP_OK) e = iot_button_register_cb(button, BUTTON_PRESS_UP, NULL, cb_release, index);
+    // 按住说话(爵爷 2026-11-20 定):超过长按阈值后松手,iot_button 只发 LONG_PRESS_UP
+    // 不再发 PRESS_UP——不补这一条,超过 500ms 的话音永远收不到「停录」事件。
+    if (e == ESP_OK) e = iot_button_register_cb(button, BUTTON_LONG_PRESS_UP, NULL, cb_release, index);
     return e;
 }
 

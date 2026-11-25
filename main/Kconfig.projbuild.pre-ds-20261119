@@ -1,0 +1,8 @@
+menu "Demo stream"
+    config DEMO_WIFI_SSID
+        string "WiFi SSID for TCP stream demo"
+        default "Asthmatic_wifi6_5G"
+    config DEMO_WIFI_PASSWORD
+        string "WiFi password for TCP stream demo"
+        default "REDACTED-WIFI-PASSWORD"
+endmenu

@@ -1,0 +1,58 @@
+// main/demo.h —— 每个演示页实现的统一接口。
+// 新增演示页 = 实现 enter/exit/key，慢服务按需实现 start/stop，再注册到 DEMOS[]。
+#pragma once
+
+#include "bsp_button.h"
+#include <stdbool.h>
+
+typedef struct {
+    const char *name;
+    void (*enter)(void);                          // 持 LVGL 锁创建并载入页面
+    void (*exit)(void);                           // lifecycle stop 成功后,持 LVGL 锁删除页面
+    void (*key)(bsp_btn_t btn, bsp_btn_ev_t ev);  // lifecycle task 调用;函数自行缩短 LVGL 锁范围
+    esp_err_t (*start)(void);                     // 可选:页面创建后,不持 LVGL 锁启动慢服务
+    esp_err_t (*stop)(void);                      // 可选:删页面前,不持 LVGL 锁停止 producer
+} demo_entry_t;
+
+// 各演示页(定义在各自的 .c 里)
+void demo_display_enter(void); void demo_display_exit(void);
+void demo_display_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+
+void demo_pixel_enter(void);  void demo_pixel_exit(void);
+void demo_pixel_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+
+void demo_stream_enter(void); void demo_stream_exit(void);
+void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+void demo_playback_reset(void);              // 本地轮播:回到片头(推流恢复后下次起播用)
+bool demo_playback_tick(void);               // 推流空闲时喂;到点解/画一帧,返回是否真画了
+bool demo_playback_wake(void);               // 任意键:唤醒待机动态并重置 120s 计时;真=本键仅唤醒
+bool demo_playback_key_swallow(void);        // 唤醒窗口内吞键(按键事件成对到达)
+int  demo_playback_mode(void);               // 0=屏保 1=待机
+void demo_playback_touch(void);              // 重置 120s 计时
+void demo_playback_hold(bool on);            // 暂停 120s 计时(对话/文字页中)
+void demo_playback_page(bool on);            // 全屏文字页在身:停播/退页重贴续播
+int  demo_stream_icon_sel(void);             // 待机选中:0音量+ 1音量- 2mic 3chevron
+bool demo_stream_icon_pressed(void);         // OK 按下态
+int  demo_stream_state_icon(void);           // 0待机 1识别 2思考 3回答
+
+void demo_button_enter(void);  void demo_button_exit(void);
+void demo_button_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+
+void demo_audio_enter(void);   void demo_audio_exit(void);
+void demo_audio_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+esp_err_t demo_audio_start(void); esp_err_t demo_audio_stop(void);
+
+void demo_battery_enter(void); void demo_battery_exit(void);
+void demo_battery_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+
+void demo_wifi_enter(void);    void demo_wifi_exit(void);
+void demo_wifi_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+esp_err_t demo_wifi_start(void); esp_err_t demo_wifi_stop(void);
+
+void demo_ble_enter(void);     void demo_ble_exit(void);
+void demo_ble_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+esp_err_t demo_ble_start(void); esp_err_t demo_ble_stop(void);
+
+void demo_low_power_enter(void); void demo_low_power_exit(void);
+void demo_low_power_key(bsp_btn_t btn, bsp_btn_ev_t ev);
+esp_err_t demo_low_power_start(void); esp_err_t demo_low_power_stop(void);

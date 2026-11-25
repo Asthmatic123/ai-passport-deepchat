@@ -1,0 +1,115 @@
+// main/demo_playback.c —— 本地轮播(推流空闲时自动接管)。
+// 片源:flash 内嵌 JPEG 帧(playback_frames.bin,FPLY 容器),tjpgd 流式解码。
+// 爵爷 2026-11-20 令:240x240 方形窗口、q4、不抽色,平滑 1:1 铺屏(上下黑边)。
+#include "demo.h"
+#include "bsp_display.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "esp_lcd_panel_ops.h"
+#include <string.h>
+#include <stdbool.h>
+
+extern const unsigned char playback_frames_start[] asm("_binary_playback_frames_bin_start");
+extern const unsigned char playback_frames_end[]   asm("_binary_playback_frames_bin_end");
+
+#include "tjpgd/tjpgd.h"
+#include "lvgl.h"
+
+#define PB_W 240
+#define PB_H 240
+#define PB_FPS 15
+#define PB_POOL 4096
+// 240x240 → 屏 240x320:宽 1:1 满,高 240 居中,上下黑边各 40 行
+#define OUT_Y0 40
+
+static uint8_t s_pool[PB_POOL];
+static uint8_t s_strip[PB_W * 16 * 3];   // MCU 行条带(240 宽 ×16 行 RGB888,11.5KB)
+static uint16_t s_row16[PB_W];
+static int s_frame = -1;
+static int s_band = 0;
+static int64_t s_next_us;
+static esp_lcd_panel_handle_t s_panel;
+static bool s_cleared;
+
+typedef struct { const uint8_t *p, *end; } pb_src_t;
+
+static size_t pb_infunc(JDEC *jd, uint8_t *buf, size_t nbyte) {
+    pb_src_t *s = jd->device;
+    size_t n = (size_t)(s->end - s->p);
+    if (n > nbyte) n = nbyte;
+    if (buf) memcpy(buf, s->p, n);
+    s->p += n;
+    return n;
+}
+
+// 一条 MCU 行攒满 → 逐行落屏:240 源像素 1:1 写 240 屏列,行 ly+40 居中。
+static void pb_flush_band(int rows) {
+    for (int y = 0; y < rows; y++) {
+        int ly = s_band + y;
+        const uint8_t *src = s_strip + (size_t)y * PB_W * 3;
+        for (int x = 0; x < PB_W; x++) {
+            uint16_t r5 = (uint16_t)(((uint32_t)src[x * 3 + 2] * 31 + 127) >> 8);
+            uint16_t g6 = (uint16_t)(((uint32_t)src[x * 3 + 1] * 63 + 127) >> 8);
+            uint16_t b5 = (uint16_t)(((uint32_t)src[x * 3] * 31 + 127) >> 8);
+            s_row16[x] = __builtin_bswap16((uint16_t)((r5 << 11) | (g6 << 5) | b5));
+        }
+        esp_lcd_panel_draw_bitmap(s_panel, 0, OUT_Y0 + ly, PB_W, OUT_Y0 + ly + 1, s_row16);
+    }
+}
+
+static int pb_outfunc(JDEC *jd, void *bitmap, JRECT *rect) {
+    int w = rect->right - rect->left + 1;
+    for (int y = rect->top; y <= rect->bottom; y++)
+        memcpy(s_strip + (size_t)(y - s_band) * PB_W * 3 + (size_t)rect->left * 3,
+               (uint8_t *)bitmap + (size_t)(y - rect->top) * w * 3, (size_t)w * 3);
+    if (rect->right == (int)jd->width - 1) {
+        pb_flush_band(rect->bottom - s_band + 1);
+        s_band = rect->bottom + 1;
+    }
+    return 1;
+}
+
+void demo_playback_reset(void) { s_frame = -1; s_cleared = false; }
+
+bool demo_playback_tick(void) {
+    int64_t now = esp_timer_get_time();
+    if (s_frame < 0) { s_frame = 0; s_next_us = now; }
+    if (now < s_next_us) return false;
+    s_next_us += 1000000 / PB_FPS;
+    if (now - s_next_us > 3000000) s_next_us = now;
+
+    const uint8_t *blob = playback_frames_start;
+    size_t size = (size_t)(playback_frames_end - playback_frames_start);
+    if (size < 16 || memcmp(blob, "FPLY", 4) != 0) return false;
+    unsigned frames = blob[6] | (blob[7] << 8);
+    if (!frames || frames > 10000) return false;
+    if ((size_t)s_frame >= frames) s_frame = 0;
+    const uint32_t *offs = (const uint32_t *)(blob + 12);
+    size_t off0 = offs[s_frame], off1 = offs[s_frame + 1];
+    if (off1 <= off0 || off1 > size) return false;
+
+    if (!s_panel) s_panel = bsp_display_panel();
+    if (!s_panel) return false;
+    if (!bsp_lvgl_lock(200)) return false;
+    if (!s_cleared) {           // 首帧清屏(上下黑边)
+        esp_lcd_panel_draw_bitmap(s_panel, 0, 0, 240, 320, NULL);
+        s_cleared = true;
+    }
+    int64_t d0 = esp_timer_get_time();
+    pb_src_t src = { .p = blob + off0, .end = blob + off1 };
+    JDEC jd;
+    JRESULT r = jd_prepare(&jd, pb_infunc, s_pool, sizeof(s_pool), &src);
+    bool ok = false;
+    if (r == JDR_OK) {
+        s_band = 0;
+        if (jd.width == PB_W && jd.height == PB_H) {
+            r = jd_decomp(&jd, pb_outfunc, 0);
+            ok = (r == JDR_OK);
+        }
+    }
+    if (ok && (s_frame % 60) == 0)
+        ESP_LOGI("play", "frame=%d dec=%lldms", s_frame, (esp_timer_get_time() - d0) / 1000);
+    bsp_lvgl_unlock();
+    if (ok) s_frame++;
+    return ok;
+}

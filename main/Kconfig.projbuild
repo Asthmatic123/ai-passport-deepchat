@@ -1,0 +1,29 @@
+menu "Demo stream"
+    config DEMO_WIFI_SSID
+        string "WiFi SSID for TCP stream demo"
+        default "Asthmatic_wifi6_5G"
+    config DEMO_WIFI_PASSWORD
+        string "WiFi password for TCP stream demo"
+        default "REDACTED-WIFI-PASSWORD"
+endmenu
+
+menu "DeepSeek direct voice"
+    config DEEPSEEK_API_KEY
+        string "DeepSeek API key (empty = feature off)"
+        default ""
+    config DEEPSEEK_MODEL
+        string "chat model"
+        default "deepseek-chat"
+    config DEEPSEEK_VOICE
+        string "TTS voice_id: stella(female) / tide(male)"
+        default "stella"
+    config DEEPSEEK_MAX_REC_S
+        int "max record seconds per turn"
+        default 30
+endmenu
+
+menu "DeepSeek web tools"
+    config DEEPSEEK_WEB_SEARCH
+        bool "enable server-side web search (deepseek_web_search)"
+        default y
+endmenu

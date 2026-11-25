@@ -1,6 +1,28 @@
 // main/demo_ble.c —— NimBLE 广播示例；手机可扫描到 FoloPassport。
 #include "demo.h"
 #include "demo_radio.h"
+// 蓝牙已按爵爷 2026-11-19 语音堆让渡案禁用(CONFIG_BT_ENABLED=n):
+// 全栈 TLS 需 ~60KB 堆,BT 静态区占 ~27KB DRAM,此页在产品流(开机直进推流页)不可达。
+// 要用 BLE:置回 CONFIG_BT_ENABLED=y 并还原 demo_ble.c.pre-bt-off-20261119 即回。
+#if !CONFIG_BT_ENABLED
+#include "lvgl.h"
+#include "esp_log.h"
+static const char *TAG = "demo_ble";
+static lv_obj_t *s_scr;
+void demo_ble_enter(void) {
+    ESP_LOGW(TAG, "BLE 已禁用(堆让渡给 DeepSeek 语音)");
+    s_scr = lv_obj_create(NULL);
+    lv_obj_set_style_bg_color(s_scr, lv_color_hex(0x000000), 0);
+    lv_obj_t *l = lv_label_create(s_scr);
+    lv_label_set_text(l, "BLE 已禁用\n(堆让渡给语音直连)");
+    lv_obj_center(l);
+    lv_screen_load(s_scr);
+}
+void demo_ble_exit(void) { if (s_scr) { lv_obj_delete(s_scr); s_scr = NULL; } }
+void demo_ble_key(bsp_btn_t b, bsp_btn_ev_t e) { (void)b; (void)e; }
+esp_err_t demo_ble_start(void) { return ESP_OK; }
+esp_err_t demo_ble_stop(void) { return ESP_OK; }
+#else  // ────────── 原始 NimBLE 广播示例 ──────────
 #include "ui_pixel.h"
 
 #include "esp_log.h"
@@ -276,3 +298,4 @@ void demo_ble_key(bsp_btn_t btn, bsp_btn_ev_t ev)
         s_state = BLE_DEMO_FAILED;
     }
 }
+#endif  // CONFIG_BT_ENABLED

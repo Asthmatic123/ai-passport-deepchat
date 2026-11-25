@@ -4,6 +4,10 @@ idf_component_register(
          "ui_pixel.c"
          "ui_pixel_math.c"
          "demo_display.c"
+         "demo_pixel.c"
+         "pix_img.c"
+         "demo_stream.c"
+         "deepseek.c"
          "demo_button.c"
          "demo_audio.c"
          "demo_battery.c"
@@ -11,6 +15,11 @@ idf_component_register(
          "demo_wifi.c"
          "demo_ble.c"
          "demo_low_power.c"
+         "provision.c"
+         "lv_font_yumen_bold17_bpp4.c"
+         "demo_playback.c"
+         "tjpgd/tjpgd.c"
     INCLUDE_DIRS "."
-    REQUIRES bsp bt esp_event esp_hw_support esp_netif esp_timer esp_wifi nvs_flash
+    EMBED_FILES "playback_frames.bin" "idle240.bin"
+    REQUIRES bsp bt esp_event esp_hw_support esp_netif esp_timer esp_wifi nvs_flash esp_http_client esp_http_server esp_partition esp-tls
 )

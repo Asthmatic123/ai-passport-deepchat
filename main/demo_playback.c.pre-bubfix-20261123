@@ -1,0 +1,511 @@
+// main/demo_playback.c —— 本地轮播(推流空闲时自动接管)。
+// 片源:flash 内嵌 438 帧 120×120 JPEG(playback_frames.bin,CMake EMBED_FILES),
+// tjpgd(LVGL 自带,ChaN 许可头保留)流式解码 → 一条 MCU 行攒满 → v2 同款
+// 「整宽单行一次 draw、只写偶数屏行」落屏——与推流观感一致,不占画布不抢堆。
+#include "demo.h"
+#include "bsp_display.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "esp_lcd_panel_ops.h"
+#include <string.h>
+#include <stdbool.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "pb_desk_img.h"   // 下部桌面静态图 240x80,裸 RGB565,字节序已反转(PC 生成)
+#include "pb_icons.h"      // 24x24 单色 icon 蒙版(lucide 风,PC 生成)
+
+extern const unsigned char playback_frames_start[] asm("_binary_playback_frames_bin_start");
+extern const unsigned char playback_frames_end[]   asm("_binary_playback_frames_bin_end");
+extern const unsigned char idle240_start[] asm("_binary_idle240_bin_start");   // 待机 240 档(天机打包)
+extern const unsigned char idle240_end[]   asm("_binary_idle240_bin_end");
+
+#include "tjpgd/tjpgd.h"   // vendored 自 LVGL(ChaN tjpgd R0.03,许可头保留)
+#include "lvgl.h"         // 仅为取 16px CJK 字模渲染 UI 文字层(爵爷 2026-11-20 分层令)
+
+#define PB_W 240                       // 屏 240
+#define SRC_W 120                      // 8 片源帧 120x120(横纵各 2x 全行上屏)
+#define PB_FPS 20        // 爵爷新设计:目标 20fps,能更高则放开
+#define PB_POOL 4096                      // lv_tjpgd 同款工作区规格
+#define PB_SAVER_N 8                      // 屏保八片(容器 0..7)
+#define PB_IDLE_MS 120000                 // 无操作 120s 回屏保
+
+static uint8_t s_pool[PB_POOL];           // tjpgd 表+MCU 工作区
+static int s_frame = -1;                 // -1 = 尚未起播,下一 tick 从 0 起
+static int64_t s_next_us;
+static esp_lcd_panel_handle_t s_panel;
+
+// —— UI 叠加层(爵爷 2026-11-20 令:全屏立绘打底,侧边按钮,文字叠其上) ——
+// 同管线行合成:立绘行写完 s_row16 后覆写 UI 像素,单写者不添线程,零堆占用。
+// 坐标皆 120 宽逻辑系(与立绘同随 2 倍放大上屏)。
+static uint8_t s_uicv[22 * 120];       // 顶部文字带 2.6KB:A4 索引 0..15,预填 1=暗灰底条;20px 字须 22 行
+static bool s_ui_ready;
+
+static void pb_ui_init(void) {         // 文字带字模一次性预渲染(与 ds_page_blit 同法)
+    extern const lv_font_t yumenBold17;   // 爵爷 2026-11-20 令:换粗体17px/bpp4
+    const lv_font_t *ft = &yumenBold17;
+    memset(s_uicv, 1, sizeof(s_uicv));               // 暗灰底条压住立绘,提字可读
+    const char *p = "立绘·分层";   // 粗体20px,5字100px 合120逻辑宽
+    int x = 4;
+    while (*p && x < 116) {   // 7字×20px=140 放120宽:改字数见下
+        uint32_t cp = (const unsigned char)*p++;
+        if (cp >= 0xE0) {
+            if (cp >= 0xF0 && p[0] && p[1] && p[2]) {
+                cp = ((cp & 7) << 18) | ((uint32_t)(p[0] & 0x3F) << 12) |
+                     ((uint32_t)(p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+                p += 3;
+            } else if (p[0]) {
+                cp = ((cp & 0xF) << 12) | ((uint32_t)(p[0] & 0x3F) << 6) | (p[1] & 0x3F);
+                p += 2;
+            }
+        } else if (cp >= 0xC0 && p[0]) {
+            cp = ((cp & 0x1F) << 6) | (*p++ & 0x3F);
+        }
+        lv_font_glyph_dsc_t g = {0};
+        if (!lv_font_get_glyph_dsc(ft, &g, cp, 0) || g.is_placeholder) { x += 16; continue; }
+
+        // 2026-11-20 真修:raw 位图正门是 lv_font_get_glyph_static_bitmap;
+        // lv_font_get_glyph_bitmap 内部必清 raw 位、走画布路,传 NULL 即 0x10 Load fault
+        const uint8_t *bm = (const uint8_t *)lv_font_get_glyph_static_bitmap(&g);
+        if (bm && g.format == LV_FONT_GLYPH_FORMAT_A4) {   // 粗体20/bpp4:A4
+            int by = (22 - (int)g.box_h) / 2;     // 22 行带内垂直居中
+            for (int gy = 0; gy < g.box_h; gy++) {
+                int py = by + gy;
+                if (py < 0 || py >= 22) continue;
+                for (int gx = 0; gx < g.box_w; gx++) {
+                    int px = x + g.ofs_x + gx;
+                    if (px < 0 || px >= 120) continue;
+                    uint32_t bit = (uint32_t)(gy * g.box_w + gx) * 4;   // 4bit/px,高半字节先
+                    int val = (bm[bit >> 3] >> (4 - (bit & 7))) & 0xF;
+                    if (val) s_uicv[py * 120 + px] = (uint8_t)val;
+                }
+            }
+        }
+        x += g.adv_w >> 4;                                // adv_w 为 1/16 像素
+    }
+    s_ui_ready = true;
+}
+
+// 行合成:立绘行已就位,UI 像素覆写其上(天然层级:按钮/文字在上,立绘打底)
+static void pb_ui_overlay(int ly, uint16_t *row16) {
+    static uint16_t gray16[16];                 // A4 16级灰线性表,首用懒建
+    if (!gray16[15]) for (int i = 0; i < 16; i++) {
+        int v = i * 255 / 15;
+        gray16[i] = __builtin_bswap16((uint16_t)(((v * 31 / 255) << 11) |
+                                                 ((v * 63 / 255) << 5) | (v * 31 / 255)));
+    }
+    const uint16_t *gray = gray16;
+    (void)0;
+    if (ly < 22) {                                       // 文字带整条覆写(含暗灰底)
+        for (int lx = 0; lx < 120; lx++) {
+            uint16_t v = gray[s_uicv[ly * 120 + lx]];
+            row16[2 * lx] = v; row16[2 * lx + 1] = v;
+        }
+    }
+    for (int i = 0; i < 3; i++) {                        // 侧边三按钮(逻辑 x96..119=屏 x192..239)
+        int top = 20 + i * 32, bot = top + 23;           // 框 y:20..43/52..75/84..107,白边 1 逻辑px
+        if (ly < top || ly > bot) continue;
+        for (int lx = 96; lx <= 119; lx++) {
+            bool edge = (ly == top || ly == bot || lx == 96 || lx == 119);
+            uint16_t v = edge ? __builtin_bswap16(0xFFFF) : 0;
+            row16[2 * lx] = v; row16[2 * lx + 1] = v;
+        }
+    }
+}
+
+typedef struct { const uint8_t *p, *end; } pb_src_t;
+
+static size_t pb_infunc(JDEC *jd, uint8_t *buf, size_t nbyte) {
+    pb_src_t *s = jd->device;
+    size_t n = (size_t)(s->end - s->p);
+    if (n > nbyte) n = nbyte;
+    if (buf) memcpy(buf, s->p, n);
+    s->p += n;
+    return n;
+}
+
+// —— 爵爷新设计 2026-11-22 二:8 片首尾相连轮播(旧待机片不显) ——
+// 源帧 120x120 q8,横纵各 2x 全行上屏(屏 y0..239);下部 y240..319 桌面静态图。20fps。
+// 16 源行=32 屏行 条带(15.36KB)。双缓冲交替:填 B 期间 A 在传,draw(B) 开头 IDF 自动 drain A,
+// 消除「同一缓冲被下一次事务抢读」——此双缓冲防抢读,与旧立绘帧双缓冲(治撕裂)不同事。
+static uint16_t s_stripbuf[2][32 * PB_W];
+static int s_bb;
+static bool s_desk_done;                         // 下部桌面图已贴
+static int s_icon_sig = -1;                      // 选中/按下/状态签名,变则重贴静态层
+
+static uint8_t s_rid;                            // 当前片号
+static uint8_t s_ropen;                          // 片已开
+static uint32_t s_roff, s_rsz;                   // 当前片在容器内偏移/尺寸
+static int s_mode;                               // 0=屏保八片连播,1=待机动态段循环
+static int s_pending_mode = -1;                  // 待切目标态(由 tick 执行,避免持锁时延)
+static bool s_fade_in;                           // 新片首帧写完後升回背光
+static bool s_base_again;                        // 进待机後第二 tick 再贴一次底图(键致 LVGL flush 会吞掉首贴)
+static int64_t s_act_us;                         // 末次按键活动时刻
+static int64_t s_swallow_us;                     // 唤醒后吞键窗口(同一按键的后续事件)
+static bool s_hold;                              // 真=暂停 120s 计时(对话/文字页中)
+static bool s_page;                              // 真=全屏文字页在身:立绘歇笔(爵爷 2026-11-23 裁①)
+
+// tjpgd B,G,R → RGB565 → 屏大端
+static inline uint16_t pb565(const uint8_t *p) {
+    uint16_t r5 = (uint16_t)(((uint32_t)p[2] * 31 + 127) >> 8);
+    uint16_t g6 = (uint16_t)(((uint32_t)p[1] * 63 + 127) >> 8);
+    uint16_t b5 = (uint16_t)(((uint32_t)p[0] * 31 + 127) >> 8);
+    return __builtin_bswap16((uint16_t)((r5 << 11) | (g6 << 5) | b5));
+}
+
+static int s_srow0;                              // 条带起始源行
+static int s_ty0;                                // 本帧目标起始屏行(屏保 0,待机动带 90)
+static int s_dup;                                // 1=原尺寸 1:1(240 档),2=横纵各 2x(120 档)
+// —— icon 合成(仅待机 1:1 档):控制四icon左上竖排、状态右上、chevron/齿轮在小鲸区 ——
+static uint16_t s_ic_c[8];                       // 0暗 1黄(选中) 2红(按下) 3电量 4状态 5齿轮
+static void pb_icon_colors(void) {
+    const uint8_t c[6][3] = {{107,114,128},{255,213,74},{255,90,90},{229,231,235},{127,209,185},{154,160,176}};
+    for (int i = 0; i < 6; i++)
+        s_ic_c[i] = __builtin_bswap16((uint16_t)(((c[i][0] * 31 / 255) << 11) |
+                                                ((c[i][1] * 63 / 255) << 5) | (c[i][2] * 31 / 255)));
+}
+static void pb_put_icon(int y, uint16_t *row, const uint8_t *m, int ix, int iy, const uint8_t *rgb) {
+    int ly = y - iy;
+    if (ly < 0 || ly >= PB_ICON_PX) return;
+    int cr = rgb[0] * 31 / 255, cg = rgb[1] * 63 / 255, cb = rgb[2] * 31 / 255;
+    for (int lx = 0; lx < PB_ICON_PX; lx++) {
+        int a = m[ly * PB_ICON_PX + lx];
+        if (!a) continue;
+        int px = ix + lx;
+        if (px < 0 || px >= PB_W) continue;
+        if (a == 255) { row[px] = __builtin_bswap16((uint16_t)((cr << 11) | (cg << 5) | cb)); continue; }
+        uint16_t d = __builtin_bswap16(row[px]);
+        int dr = (d >> 11) & 31, dg = (d >> 5) & 63, db = d & 31;
+        int nr = (dr * (255 - a) + cr * a) / 255, ng = (dg * (255 - a) + cg * a) / 255, nb = (db * (255 - a) + cb * a) / 255;
+        row[px] = __builtin_bswap16((uint16_t)((nr << 11) | (ng << 5) | nb));
+    }
+}
+#define IX_L 8                                     // 左列 icon 左缘
+#define IX_R 192                                   // 右列 icon 左缘(240-40-8,右缘 8px 边距)
+#define IY0  6                                     // 首行 icon 顶缘(竖距 44)
+static void pb_icon_row(int y, uint16_t *row) {
+    if (!s_mode || s_dup != 1) return;
+    int sel = demo_stream_icon_sel();
+    bool pr = demo_stream_icon_pressed();
+    int st = demo_stream_state_icon();
+    static const uint8_t C_DIM[3]={107,114,128}, C_SEL[3]={255,213,74}, C_PR[3]={255,90,90},
+                         C_BAT[3]={229,231,235}, C_ST[3]={127,209,185}, C_GEAR[3]={154,160,176};
+    pb_put_icon(y, row, PB_IC_battery, IX_L, IY0, C_BAT);            // 电量:恒亮,不可选
+    static const struct { const uint8_t *m; int x, y; } ctl[4] = {              // 统一栅格:左列 x=8、竖距 44;右列统一右缘 x=192
+        { PB_IC_volp, IX_L, IY0 + 44 }, { PB_IC_volm, IX_L, IY0 + 88 }, { PB_IC_mic, IX_L, IY0 + 132 },
+        { PB_IC_chev, IX_R, 240 },
+    };
+    for (int i = 0; i < 4; i++)
+        pb_put_icon(y, row, ctl[i].m, ctl[i].x, ctl[i].y, (i == sel) ? (pr ? C_PR : C_SEL) : C_DIM);
+    static const uint8_t *const sm[4] = { PB_IC_s_idle, PB_IC_s_rec, PB_IC_s_think, PB_IC_s_play };
+    pb_put_icon(y, row, sm[(st < 0 || st > 3) ? 0 : st], IX_R, IY0, C_ST);   // 状态:右上
+    pb_put_icon(y, row, PB_IC_gear, IX_R, 280, C_GEAR);                     // 齿轮:空转
+}
+// ── 小鲸区气泡叠字(用户框上、agent 框下,整行圆角框,17px×2 行,墨迹居中) ──
+#define BUB_X 8
+#define BUB_W 184                                   // x 8..192:右让开 chevron/齿轮(x=192 起)
+#define BUB_H 36
+extern bool demo_stream_msg(int who, char *buf, size_t cap);
+extern bool demo_stream_msg_dirty(void);
+extern int  demo_stream_text_canvas(const char *txt, uint8_t *cv, int w, int h, int line_h, int max_lines);
+static uint8_t s_bub[2][BUB_W * BUB_H];            // 2 框 × 184×36 灰度(0..15)
+static bool s_bub_has[2];                          // 该框有话说才画框,空则不画
+static void pb_bub_build(void) {
+    char t[64];
+    memset(s_bub, 0, sizeof(s_bub));
+    s_bub_has[0] = demo_stream_msg(0, t, sizeof(t));
+    if (s_bub_has[0]) demo_stream_text_canvas(t, s_bub[0], BUB_W, BUB_H, 18, 2);
+    s_bub_has[1] = demo_stream_msg(1, t, sizeof(t));
+    if (s_bub_has[1]) demo_stream_text_canvas(t, s_bub[1], BUB_W, BUB_H, 18, 2);
+}
+static void pb_bub_row(int y, uint16_t *row) {
+    if (!s_mode || s_dup != 1) return;
+    int ly = y - 240;
+    for (int b = 0; b < 2; b++) {
+        if (!s_bub_has[b]) continue;
+        int top = b ? 42 : 2;
+        if (ly < top || ly >= top + BUB_H) continue;
+        int k = ly - top, inset = 0;
+        if (k < 4) inset = 3 - k;                     // 圆角 4:边缘行收 3/2/1px
+        else if (k > BUB_H - 5) inset = 3 - (BUB_H - 1 - k);
+        const uint8_t *cv = s_bub[b] + (size_t)k * BUB_W;
+        int br = b ? 30 : 42, bgc = b ? 51 : 74, bb = b ? 80 : 107;   // 下深蓝 agent / 上淡蓝用户
+        int cr5 = br * 31 / 255, cg6 = bgc * 63 / 255, cb5 = bb * 31 / 255;
+        int vr = 229 * 31 / 255, vg = 231 * 63 / 255, vb = 235 * 31 / 255;
+        for (int x = inset; x < BUB_W - inset; x++) {
+            int px = BUB_X + x;
+            if (px < 0 || px >= PB_W) continue;
+            int al = cv[x] * 17;                     // 4bit → 0..255
+            if (!al) { row[px] = __builtin_bswap16((uint16_t)((cr5 << 11) | (cg6 << 5) | cb5)); continue; }
+            uint16_t d = __builtin_bswap16(row[px]);
+            int dr = (d >> 11) & 31, dg = (d >> 5) & 63, db = d & 31;
+            int nr = (dr * (255 - al) + vr * al) / 255, ng = (dg * (255 - al) + vg * al) / 255,
+                nb = (db * (255 - al) + vb * al) / 255;
+            row[px] = __builtin_bswap16((uint16_t)((nr << 11) | (ng << 5) | nb));
+        }
+    }
+}
+
+static int pb_outfunc(JDEC *jd, void *bitmap, JRECT *rect) {
+    const uint8_t *bmp = (const uint8_t *)bitmap;
+    int w = rect->right - rect->left + 1;
+    for (int y = rect->top; y <= rect->bottom; y++) {
+        const uint8_t *src = bmp + (size_t)(y - rect->top) * w * 3;
+        uint16_t *buf = s_stripbuf[s_bb];
+        uint16_t *r0 = buf + (size_t)(s_dup * (y - s_srow0)) * PB_W + (size_t)rect->left * s_dup;
+        for (int x = 0; x < w; x++) {
+            uint16_t v = pb565(src + x * 3);
+            r0[s_dup * x] = v;
+            if (s_dup == 2) { r0[2 * x + 1] = v; r0[PB_W + 2 * x] = v; r0[PB_W + 2 * x + 1] = v; }
+        }
+        if (s_dup == 1) pb_icon_row(s_ty0 + y, r0 - (size_t)rect->left);   // 行首(r0 已偏移到本 MCU 块左缘)
+        if (rect->right == (int)jd->width - 1) {          // 本源行满:每 16 源行整块写一次
+            int last = (y == (int)jd->height - 1);
+            if ((y - s_srow0) == 15 || last) {
+                int rows = s_dup * (y - s_srow0 + 1);
+
+                esp_lcd_panel_draw_bitmap(s_panel, 0, s_ty0 + s_dup * s_srow0,
+                                          PB_W, s_ty0 + s_dup * s_srow0 + rows, s_stripbuf[s_bb]);
+                s_bb ^= 1;                       // 换缓冲:下一块填另一块,不与在途传输同缓冲
+                s_srow0 = y + 1;
+            }
+        }
+    }
+    return 1;
+}
+
+void demo_playback_reset(void) {
+    s_frame = -1; s_rid = 0; s_ropen = 0;
+    s_pending_mode = -1; s_fade_in = false;
+    extern volatile bool g_lcd_flush_skip;
+    g_lcd_flush_skip = false;                    // 退播:LVGL 恢复刷屏
+    bsp_display_backlight(100);                  // 推流接回/退播:亮度必达满,防卡黑
+}
+
+// 背光淡变(爵爷准方案①):4 步 ×30ms ≈ 120ms,只动 LEDC,不碰屏数据
+static void pb_bl_fade(int from, int to) {
+    int step = (to > from) ? 25 : -25;
+    for (int p = from; p != to; p += step) {
+        bsp_display_backlight((uint8_t)p);
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+    bsp_display_backlight((uint8_t)to);
+}
+
+// 模式内片序:屏保 0..7 循环;待机恒第 8 片
+static int pb_next_clip(int r) { return (r + 1) % PB_SAVER_N; }
+static void pb_goto_clip(int r) { s_rid = (uint8_t)r; s_frame = 0; s_ropen = 0; }
+
+// 爵爷令:任意键唤醒待机动态并重置 120s 计时
+int demo_playback_mode(void) { return s_mode; }   // 0=屏保 1=待机
+void demo_playback_touch(void) { s_act_us = esp_timer_get_time(); }
+void demo_playback_hold(bool on) { s_hold = on; }  // 对话/文字页期间停计时
+void demo_playback_page(bool on) {                // 全屏页进出:进停播、退重贴底图与桌面再续播
+    s_page = on;
+    if (!on) { s_base_again = s_mode; s_desk_done = false; s_next_us = esp_timer_get_time(); }
+}
+
+bool demo_playback_key_swallow(void) {           // 唤醒窗口内:本键的其余事件一律吞掉
+    return esp_timer_get_time() < s_swallow_us;
+}
+
+bool demo_playback_wake(void) {                  // 返回真:本次按键仅作唤醒,页面勿再执行功能
+    s_act_us = esp_timer_get_time();
+    if (!s_mode && s_pending_mode < 0) {         // 屏保→待机:tick 内淡出再切
+        s_pending_mode = 1;
+        s_swallow_us = s_act_us + 900000;        // 900ms:CLICK 由按键任务迟合成,窗口须盖住整次按键
+        return true;
+    }
+    return false;
+}
+
+// 取容器内第 i 片:FPLY 串接 + FLYD 尾目录(u16 cnt + cnt×(u32 off,u32 size))
+static bool pb_clip(uint8_t i, uint32_t *off, uint32_t *sz) {
+    const uint8_t *blob = playback_frames_start;
+    size_t size = (size_t)(playback_frames_end - playback_frames_start);
+    static bool dir_ok; static uint8_t cnt; static uint32_t o[16], z[16];
+    if (!dir_ok) {
+        for (size_t k = size - 8; k >= 16; k--) {
+            if (memcmp(blob + k, "FLYD", 4) == 0) {
+                cnt = blob[k + 4] | (blob[k + 5] << 8);
+                if (cnt > 16) cnt = 16;
+                for (uint8_t j = 0; j < cnt; j++) {
+                    memcpy(&o[j], blob + k + 8 + 8 * j, 4);
+                    memcpy(&z[j], blob + k + 12 + 8 * j, 4);
+                }
+                break;
+            }
+        }
+        dir_ok = true;
+    }
+    if (!cnt || i >= cnt) return false;
+    *off = o[i]; *sz = z[i];
+    return true;
+}
+
+// —— 待机档 240:FPLY 尾目录 cnt=2(段0 底图 JPEG 240x240,段1 动带 FPLY 240x46 52 帧) ——
+static uint32_t s_bi_o, s_bi_s, s_bd_o, s_bd_s;
+static const uint32_t *s_bd_tab; static const uint8_t *s_bd_data; static unsigned s_bd_n;
+static bool s_bd_ready;
+static bool pb_idle_locate(void) {
+    if (s_bd_ready) return true;
+    const uint8_t *b = idle240_start; size_t n = (size_t)(idle240_end - idle240_start);
+    if (n < 32) return false;
+    size_t k = n - 8;
+    for (; k >= 16; k--) if (memcmp(b + k, "FLYD", 4) == 0) break;
+    if (k < 16) return false;
+    memcpy(&s_bi_o, b + k + 8, 4);  memcpy(&s_bi_s, b + k + 12, 4);
+    memcpy(&s_bd_o, b + k + 16, 4); memcpy(&s_bd_s, b + k + 20, 4);
+    const uint8_t *cb = b + s_bd_o;
+    if (s_bd_s < 16 || memcmp(cb, "FPLY", 4) != 0) return false;
+    s_bd_n = cb[6] | (cb[7] << 8);
+    if (!s_bd_n) return false;
+    s_bd_tab = (const uint32_t *)(cb + 12);           // 偏移相对帧数据基址
+    s_bd_data = cb + 12 + 4 * s_bd_n;
+    s_bd_ready = true;
+    return true;
+}
+
+static bool pb_idle_base(void) {                     // 进待机态贴底图一次(1:1, y0..239)
+    if (!pb_idle_locate()) return false;
+    pb_src_t src = { idle240_start + s_bi_o, idle240_start + s_bi_o + s_bi_s };
+    JDEC jd;
+    s_dup = 1; s_ty0 = 0; s_srow0 = 0;
+    bool ok = jd_prepare(&jd, pb_infunc, s_pool, sizeof(s_pool), &src) == JDR_OK &&
+              jd.width == 240 && jd.height == 240 && jd_decomp(&jd, pb_outfunc, 0) == JDR_OK;
+    if (!ok) ESP_LOGW("play", "idle base fail");
+    return ok;
+}
+
+static void pb_desk_blit(void) {                       // 下部 80 行桌面图(含 chevron/齿轮),调用者持 LVGL 锁
+    for (int r = 0; r < 80; r += 32) {                 // 32+32+16 行,flash→RAM 走 CPU 拷贝,不涉 DMA 直读 flash
+        int rows = (80 - r) < 32 ? (80 - r) : 32;
+        uint16_t *buf = s_stripbuf[s_bb];              // 必用 s_bb:底图末条带仍在该缓冲在途,固定 0/1 会覆写它(y240 交界 5px 重叠之因)
+        memcpy(buf, &PB_DESK_IMG[r * 240], (size_t)rows * 240 * 2);
+        for (int i = 0; i < rows; i++) {
+            pb_icon_row(240 + r + i, buf + (size_t)i * PB_W);
+            pb_bub_row(240 + r + i, buf + (size_t)i * PB_W);
+        }
+        esp_lcd_panel_draw_bitmap(s_panel, 0, 240 + r, 240, 240 + r + rows, buf);
+        s_bb ^= 1;                                      // draw 开头 IDF drain 上一块,故下一块可安全换用另一缓冲
+    }
+}
+
+static void pb_repaint_static(void) {                    // 选中/状态变:重贴 240 底图与桌面(含 icon)
+    if (!s_panel) return;
+    if (!bsp_lvgl_lock(200)) return;
+    pb_idle_base();
+    pb_desk_blit();
+    bsp_lvgl_unlock();
+}
+
+bool demo_playback_tick(void) {
+    int64_t now = esp_timer_get_time();
+    if (s_frame < 0) { s_frame = 0; s_next_us = now; }
+    if (!s_panel) s_panel = bsp_display_panel();
+    if (!s_panel) return false;
+    extern volatile bool g_lcd_flush_skip;
+    if (s_page) {                                // 全屏文字页在身:立绘歇笔,LVGL 照刷(页靠它画)
+        g_lcd_flush_skip = false;
+        return false;
+    }
+    g_lcd_flush_skip = true;                     // 播片占屏期间:LVGL 勿刷,免盖底图/直写帧
+    if (!s_desk_done) pb_bub_build();
+    if (!s_desk_done && bsp_lvgl_lock(50)) {              // 下部 y240..319 桌面图一次
+        pb_desk_blit();
+        s_desk_done = true;
+        bsp_lvgl_unlock();
+    }
+    if (s_desk_done && demo_stream_msg_dirty() && bsp_lvgl_lock(50)) {   // DS 新话:重贴小鲸区叠字
+        pb_bub_build();
+        pb_desk_blit();
+        bsp_lvgl_unlock();
+    }
+    if (!s_ui_ready) pb_ui_init();
+    if (s_pending_mode >= 0) {                             // 切态:先淡出→换档→首帧後淡入
+        pb_bl_fade(100, 0);
+        bool done = false;
+        if (s_pending_mode) {                               // 进待机:底图 1:1 贴满,再逐帧写动带
+            if (bsp_lvgl_lock(200)) { s_mode = 1; pb_idle_base(); bsp_lvgl_unlock(); done = true; }
+        } else { s_mode = 0; pb_goto_clip(0); done = true; }
+        if (done) { s_pending_mode = -1; s_frame = 0; s_fade_in = true; s_base_again = s_mode; }
+        else { bsp_display_backlight(100); return false; }   // 锁被占:抬亮,下轮再切,勿跳底图
+    }
+    if (s_mode && !s_hold && s_pending_mode < 0 && now - s_act_us > (int64_t)PB_IDLE_MS * 1000)  // 闲 120s:回屏保
+        s_pending_mode = 0;
+    if (now < s_next_us) return false;
+    s_next_us += 1000000 / PB_FPS;
+    if (now - s_next_us > 3000000) s_next_us = now;
+
+    if (s_mode) {                                         // 待机档:每帧只写动带 46 行(y90..135)
+        int sig = demo_stream_icon_sel() * 8 + demo_stream_state_icon() * 2 + (demo_stream_icon_pressed() ? 1 : 0);
+        if (sig != s_icon_sig) { s_icon_sig = sig; pb_repaint_static(); }
+        if (!pb_idle_locate()) return false;
+        if (s_base_again) {                               // 次 tick 补贴底图:LVGL 因按键失效刷屏,会把首贴盖黑
+            s_base_again = false;
+            if (bsp_lvgl_lock(200)) { pb_idle_base(); bsp_lvgl_unlock(); }
+        }
+        if ((size_t)s_frame >= s_bd_n) s_frame = 0;
+        uint32_t b0 = s_bd_tab[s_frame];
+        uint32_t b1 = (s_frame + 1 < (int)s_bd_n) ? s_bd_tab[s_frame + 1]
+                    : (uint32_t)(s_bd_s - (size_t)(s_bd_data - (idle240_start + s_bd_o)));
+        if (b1 <= b0) return false;
+        if (!bsp_lvgl_lock(200)) return false;
+        int64_t bd0 = esp_timer_get_time();
+        pb_src_t bsrc = { s_bd_data + b0, s_bd_data + b1 };
+        JDEC bjd; bool bok = false;
+        s_dup = 1; s_ty0 = 90; s_srow0 = 0;
+        if (jd_prepare(&bjd, pb_infunc, s_pool, sizeof(s_pool), &bsrc) == JDR_OK &&
+            bjd.width == 240 && bjd.height == 46)
+            bok = jd_decomp(&bjd, pb_outfunc, 0) == JDR_OK;
+        bsp_lvgl_unlock();
+        if (s_fade_in) { s_fade_in = false; pb_bl_fade(0, 100); }
+        if (!bok) { ESP_LOGW("play", "idle f%d fail", s_frame); return false; }
+        if ((s_frame % 20) == 0)
+            ESP_LOGI("play", "idle frame=%d dec=%lldms", s_frame, (esp_timer_get_time() - bd0) / 1000);
+        s_frame++;
+        return true;
+    }
+    if (!s_ropen) {                                       // 开当前片
+        bool okc = pb_clip(s_rid, &s_roff, &s_rsz);
+        if (!okc) { s_rid = 0; okc = pb_clip(s_rid, &s_roff, &s_rsz); }
+        if (!okc) return false;
+        s_ropen = 1;
+    }
+    const uint8_t *blob = playback_frames_start;
+    const uint8_t *cb = blob + s_roff;
+    uint32_t cs = s_rsz;
+    if (cs < 16 || memcmp(cb, "FPLY", 4) != 0) return false;
+    unsigned frames = cb[6] | (cb[7] << 8);
+    if (!frames) return false;
+    if ((size_t)s_frame >= frames) {                      // 片尾:切下片(顺序,末片回首)
+        s_frame = 0;
+        s_rid = (uint8_t)pb_next_clip(s_rid);
+        if (!pb_clip(s_rid, &s_roff, &s_rsz)) { s_rid = 0; pb_clip(s_rid, &s_roff, &s_rsz); }
+        cb = blob + s_roff; cs = s_rsz;
+        frames = cb[6] | (cb[7] << 8);
+        if (!frames) { s_rid = 0; return false; }
+    }
+    const uint8_t *tab = cb + 12;                        // 偏移表相对帧数据基址
+    const uint8_t *data = tab + 4 * frames;
+    uint32_t o0 = *(const uint32_t *)(tab + 4 * s_frame);
+    uint32_t o1 = (s_frame + 1 < (int)frames) ? *(const uint32_t *)(tab + 4 * (s_frame + 1))
+                                              : (uint32_t)(cs - (size_t)(data - cb));
+    if (o1 <= o0) return false;
+    if (!bsp_lvgl_lock(200)) return false;                // 解码+写屏同在 LVGL 锁内(与立绘直写同法)
+    int64_t d0 = esp_timer_get_time();
+    pb_src_t src = { data + o0, data + o1 };
+    JDEC jd;
+    bool ok = false;
+    if (jd_prepare(&jd, pb_infunc, s_pool, sizeof(s_pool), &src) == JDR_OK &&
+        jd.width == SRC_W && jd.height == SRC_W) {
+        s_dup = 2; s_ty0 = 0; s_srow0 = 0;
+        ok = jd_decomp(&jd, pb_outfunc, 0) == JDR_OK;
+    }
+    bsp_lvgl_unlock();
+    if (s_fade_in) { s_fade_in = false; pb_bl_fade(0, 100); }   // 新片首帧已写完,再升亮(解败亦须抬亮,防卡黑)
+    if (!ok) { ESP_LOGW("play", "f%d/%d fail", s_rid, s_frame); return false; }
+    if ((s_frame % 20) == 0)
+        ESP_LOGI("play", "clip=%d frame=%d dec=%lldms", s_rid, s_frame, (esp_timer_get_time() - d0) / 1000);
+    s_frame++;
+    return true;
+}
