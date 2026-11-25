@@ -23,6 +23,7 @@
 #include "esp_task_wdt.h"
 #include "lwip/sockets.h"
 #include "lwip/tcp.h"
+#include "lwip/stats.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
@@ -236,9 +237,13 @@ static void pump_task(void *arg) {
     s_state = QW_CONNECTING;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd >= 0) {
-        // 云端 IP(47.x/101.x)则连 443 直测互联网路径裸吞吐;其余按 LAN 8898
-        bool cloud = strncmp(s_host, "47.", 3) == 0 || strncmp(s_host, "101.", 4) == 0;
-        struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(cloud ? 443 : 8898) };
+        // WAN 吞吐案(2026-11-26):pump 键支持 IP:port——云端 443  RST 太快测不出,
+        // 改泵 tcpbin.com:4242(45.79.112.203)等外网 echo 对照 LAN。格式 IP 或 IP:port。
+        int port = 8898;
+        if (strncmp(s_host, "47.", 3) == 0 || strncmp(s_host, "101.", 4) == 0) port = 443;
+        char *colon = strchr(s_host, ':');
+        if (colon) { *colon = 0; port = atoi(colon + 1); }
+        struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(port) };
         inet_aton(s_host, &sa.sin_addr);
         int nd = 1;
         if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
@@ -434,8 +439,6 @@ void qw_open(void) {
     // LAN 泵流暗桩:NVS 有 pump=<IP> 即改向局域网裸 TCP 泵流测吞吐,不连云
     char pump[32] = "";
     bool is_pump = prov_get("pump", pump, sizeof(pump)) > 0 && pump[0];
-    // 诊断期:无 NVS 注入亦默认泵云端 443,直测互联网路径裸吞吐(一举免配网)
-    if (!is_pump) { snprintf(pump, sizeof(pump), "101.201.58.201"); is_pump = true; }
     if (is_pump) snprintf(s_host, sizeof(s_host), "%s", pump);
     if (xTaskCreate(is_pump ? pump_task : qw_task, is_pump ? "pump" : "qwen_rt",
                     8192, NULL, 6, NULL) != pdPASS) {
