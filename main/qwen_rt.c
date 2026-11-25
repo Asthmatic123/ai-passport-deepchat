@@ -28,13 +28,13 @@
 #include <string.h>
 #include <stdlib.h>
 
-#define QW_HEAP_GUARD  48640            // 同 DS 实测:TLS 握手需 ~29K 连续,留足余量
+#define QW_HEAP_GUARD  25600            // 握手最大单块=inbuf 8192;峰值合计~20-25K(原 48640 无据,2026-11-26 实测碎片化下屡拒,降为务实门槛)
 #define QW_MODEL       "qwen-audio-3.1-realtime-flash"   // flash 档快且省;换 plus 改此一处
 #define QW_VOICE       "longanqian"   // 千问云文档用名(2026-11-25 PC PoC 实测通)
 #define QW_UP_CHUNK    1280             // 40ms @16k/16bit/mono,与 audio_task 20ms 节拍对开
 #define QW_PLAY_CAP    8192             // 下行 16k 播环 512ms(降采样后)
 #define QW_UPQ_CAP     (QW_UP_CHUNK * 8)  // 上行队列 320ms
-#define QW_RXBUF_CAP   16384            // WS 文本帧重组上限(单帧超此=截断丢弃)
+#define QW_RXBUF_CAP   6144             // WS 文本帧重组上限:音频 delta 帧 ~3K,两倍余量(原 16K 虚耗加剧碎片化,2026-11-26 六连败实证)
 #define QW_TXBUF_CAP   2560             // 上行 JSON 帧(1280B PCM→1708B b64+壳<200B)
 #define QW_TAIL_US     500000           // 播报尾护:播毕再门控 0.5s(官方示例同值)
 
@@ -58,6 +58,8 @@ extern void ds_hist_append(uint8_t role, const char *txt);
 // 纯读探key,不写 s_auth/s_host——组串只在 qw_open 建任务前一次性做,
 // 否则 UI 每帧调此函数会与 qw_task 读串数据竞争(判官审查 2026-11-25)。
 bool qw_ready(void) {
+    extern int prov_linkmode(void);        // 2026-11-26 隔离:1=仅 ds,qwen 全链不起
+    if (prov_linkmode() == 1) return false;
     char k[128] = "";
     if (prov_get("qkey", k, sizeof(k)) <= 0 || !k[0]) return false;
     return true;
@@ -213,17 +215,23 @@ static int qw_send_uplink(esp_tls_t *tls, char *txbuf) {
 
 static void qw_task(void *arg) {
     (void)arg;
-    char *rxbuf = malloc(QW_RXBUF_CAP);
-    char *txbuf = malloc(QW_TXBUF_CAP);
-    s_play = xStreamBufferCreate(QW_PLAY_CAP, 1);
-    s_up   = xStreamBufferCreate(QW_UPQ_CAP, 1);
     esp_tls_t *tls = NULL;
     const char *failmsg = NULL;
-
-    if (!rxbuf || !txbuf || !s_play || !s_up) { failmsg = "内存不足"; goto out; }
+    char *rxbuf = NULL, *txbuf = NULL;   // 先声明后赋值:守卫 goto 不得跳过初始化
+    // 守卫先于一切分配:原序先吞 20K+ 缓冲再查,守卫形同虚设反成自杀闸(2026-11-26 六连败);
+    // 先查再分,不足则白手退出,碎片不被本任务加剧
     if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < QW_HEAP_GUARD) {
-        failmsg = "内存不足TLS"; goto out;
+        failmsg = "内存不足TLS";
+        ESP_LOGW(TAG, "tls guard free=%u maxblk=%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        goto out;
     }
+    rxbuf = malloc(QW_RXBUF_CAP);
+    txbuf = malloc(QW_TXBUF_CAP);
+    s_play = xStreamBufferCreate(QW_PLAY_CAP, 1);
+    s_up   = xStreamBufferCreate(QW_UPQ_CAP, 1);
+    if (!rxbuf || !txbuf || !s_play || !s_up) { failmsg = "内存不足"; goto out; }
 
     {
         esp_tls_cfg_t cfg = { .crt_bundle_attach = esp_crt_bundle_attach, .timeout_ms = 10000 };
@@ -310,8 +318,9 @@ out:
     s_responding = false; s_playing = false;
     s_state = QW_IDLE;
     if (failmsg) {
-        ESP_LOGW(TAG, "session fail: %s free=%u", failmsg,
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+        ESP_LOGW(TAG, "session fail: %s free=%u maxblk=%u", failmsg,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         demo_stream_ds_notify(0, failmsg);
         demo_stream_ds_notify(3, failmsg);
     } else {

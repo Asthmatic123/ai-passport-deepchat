@@ -24,6 +24,7 @@
 #include "lvgl.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_heap_caps.h"
 #include <string.h>
 #include <errno.h>
@@ -426,6 +427,9 @@ static esp_err_t wifi_start(void) {
 // ── 主任务:喂本地轮播并刷状态。推帧/MOSS 已全删(2026-11-23 爵爷令) ──
 static void stream_task(void *arg) {
     (void)arg;
+    // 看门狗(2026-11-26 冻结案):5s 不喂即 panic 收尸——应用层互等死锁再犯必有全尸可验,
+    // 不再是无 panic 全哑。panic 后自动重启,板有电池亦能自复。
+    esp_task_wdt_add(NULL);
     esp_err_t we = wifi_start();               // WiFi 只为 DeepSeek 云端 API
     if (we != ESP_OK) ESP_LOGW("stream", "wifi start %s", esp_err_to_name(we));
     static bool st_done;                       // 自检:循环内一次性触发,勿阻塞(无网时不能卡住播片)
@@ -436,7 +440,12 @@ static void stream_task(void *arg) {
     while (s_run) {
         if (!st_done && s_wifi_ok) {
             if (qw_busy()) st_done = true;    // qwen 会话期勿并起自检(堆峰无兜底,判官审查 2026-11-25)
-            else { st_done = true; ds_selftest(); }   // 等 IP 后静音走一遍 ASR
+            else {
+                st_done = true;
+                esp_task_wdt_delete(NULL);    // 自检同步走网络可数十秒,超 5s 狗限:摘狗跑,毕即复挂
+                ds_selftest();
+                esp_task_wdt_add(NULL);
+            }   // 等 IP 后静音走一遍 ASR
         }
         bool hold = s_page_on || ds_state() != DS_IDLE || qw_busy();
         demo_playback_hold(hold);
@@ -482,8 +491,10 @@ static void stream_task(void *arg) {
                      (int)got, (int)s_page_on, demo_playback_mode(), (int)ds_state(),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
         }
+        esp_task_wdt_reset();
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+    esp_task_wdt_delete(NULL);
     vTaskDelete(NULL);
 }
 
@@ -605,8 +616,10 @@ static void audio_task(void *arg) {
         ESP_LOGE("stream", "audio init/fmt fail"); free(mic); audio_task_exit(); return;
     }
     bsp_audio_set_volume((uint8_t)s_volume);
+    esp_task_wdt_add(NULL);
     uint32_t cur_sr = PLAY_SR;
     while (s_audio_run) {
+        esp_task_wdt_reset();
         ds_state_t st = ds_state();
         bool qw_on = qw_busy();
         // qwen 会话期锁 16k(上行直通 mic);DS 录音 16k;余 24k(TTS/待机)
@@ -681,6 +694,7 @@ static void audio_task(void *arg) {
         }
         vTaskDelay(pdMS_TO_TICKS(20));
     }
+    esp_task_wdt_delete(NULL);
     free(mic);
     ESP_LOGI("stream", "audio 任务结束");
     audio_task_exit();

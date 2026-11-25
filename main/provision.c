@@ -40,6 +40,7 @@ static uint16_t s_ap_n;
 
 bool prov_active(void) { return s_on; }
 
+
 // ── NVS 读写(wifi_start / ds_ready 共用) ──
 int prov_get(const char *key, char *buf, size_t cap) {
     nvs_handle_t h;
@@ -64,6 +65,16 @@ static void prov_put(const char *key, const char *val) {
     nvs_set_str(h, key, val);
     nvs_commit(h);
     nvs_close(h);
+}
+
+// 链路选择(2026-11-26 爵爷令:配网页选 DS/Qwen,重启后运行时互斥只 init 选中者):
+// 0=auto(默认,qwen 有 key 优先) 1=仅 ds 2=仅 qwen。键缺/未知按 auto。
+int prov_linkmode(void) {
+    char v[8] = "";
+    if (prov_get("linkmode", v, sizeof(v)) <= 0) return 0;
+    if (!strcmp(v, "ds"))   return 1;
+    if (!strcmp(v, "qwen")) return 2;
+    return 0;
 }
 
 // ── 表单解析(application/x-www-form-urlencoded) ──
@@ -140,6 +151,12 @@ static const char PAGE[] =
 "<span style='color:#aaa'>切走 WiFi 后本页会断开，属正常，重连即可。</span></li>"
 "<li><b>把 Key 粘贴到上面输入框。</b></li></ol></div><br>"
 "Qwen Key（可空，配了走实时语音）<br><input name=qkey placeholder='sk-...' style='width:95%'><br>"
+"<label>语音链路（选谁开机只起谁，互不抢内存）</label>"
+"<select name=linkmode style='width:95%;padding:10px'>"
+"<option value='qwen'>Qwen 实时语音</option>"
+"<option value='ds'>DeepSeek 按住说话</option>"
+"<option value='auto'>自动（Qwen 优先，无 key 退回 DeepSeek）</option>"
+"</select><br>"
 "<label>人设提示词（留空=默认大肥鱼；改这里等于换角色）</label>"
 "@PERSONA@"
 "<p style='color:#888;margin:4px 0 12px'>上限约 340 字（1,023 字节），超长自动截断；"
@@ -204,6 +221,9 @@ static esp_err_t h_save(httpd_req_t *r) {
     if (form_get(body, "pass", v, P_VAL) > 0) prov_put("pass", v);
     if (form_get(body, "key",  v, P_VAL) > 0) prov_put("dkey", v);
     if (form_get(body, "qkey",  v, P_VAL) > 0) prov_put("qkey", v);    // 2026-11-25 qwen realtime
+    if (form_get(body, "linkmode", v, P_VAL) > 0) {
+        if (!strcmp(v,"ds") || !strcmp(v,"qwen") || !strcmp(v,"auto")) prov_put("linkmode", v);
+    }
     if (form_get(body, "persona", v, P_VAL) >= 0) {      // 存在即处理:空=删键恢复默认
         char *t = v;
         while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;

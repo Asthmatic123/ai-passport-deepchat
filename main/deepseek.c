@@ -163,6 +163,13 @@ static void fail(const char *why, StreamBufferHandle_t mine) {
 ds_state_t ds_state(void) { return s_state; }
 
 bool ds_ready(void) {
+    // 2026-11-26 隔离(爵爷令):qwen-only 且 qkey 已配,DS 全链不起——
+    // selftest/录音/上云一并休眠,堆不并发。qkey 缺时退回双链兜底(勿成砖)。
+    extern int prov_linkmode(void);
+    if (prov_linkmode() == 2) {
+        char qk[8] = "";
+        if (prov_get("qkey", qk, sizeof(qk)) > 0 && qk[0]) return false;
+    }
     if (!s_inited) {
         s_inited = true;
         s_mtx = xSemaphoreCreateMutex();
