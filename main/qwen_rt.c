@@ -236,7 +236,9 @@ static void pump_task(void *arg) {
     s_state = QW_CONNECTING;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd >= 0) {
-        struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(8898) };
+        // 云端 IP(47.x/101.x)则连 443 直测互联网路径裸吞吐;其余按 LAN 8898
+        bool cloud = strncmp(s_host, "47.", 3) == 0 || strncmp(s_host, "101.", 4) == 0;
+        struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(cloud ? 443 : 8898) };
         inet_aton(s_host, &sa.sin_addr);
         int nd = 1;
         if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) == 0) {
@@ -432,6 +434,8 @@ void qw_open(void) {
     // LAN 泵流暗桩:NVS 有 pump=<IP> 即改向局域网裸 TCP 泵流测吞吐,不连云
     char pump[32] = "";
     bool is_pump = prov_get("pump", pump, sizeof(pump)) > 0 && pump[0];
+    // 诊断期:无 NVS 注入亦默认泵云端 443,直测互联网路径裸吞吐(一举免配网)
+    if (!is_pump) { snprintf(pump, sizeof(pump), "101.201.58.201"); is_pump = true; }
     if (is_pump) snprintf(s_host, sizeof(s_host), "%s", pump);
     if (xTaskCreate(is_pump ? pump_task : qw_task, is_pump ? "pump" : "qwen_rt",
                     8192, NULL, 6, NULL) != pdPASS) {
