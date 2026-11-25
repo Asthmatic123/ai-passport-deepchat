@@ -20,6 +20,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_task_wdt.h"
 #include "lwip/sockets.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/stream_buffer.h"
@@ -292,7 +293,9 @@ static void qw_task(void *arg) {
         demo_stream_ds_notify(0, "Qwen会话已开");
     }
 
+    esp_task_wdt_add(NULL);               // 2026-11-26 判官提示:qwen 任务亦注册,卷入锁死即收尸
     while (!s_stop) {
+        esp_task_wdt_reset();
         // 上行尽量清空(每拍最多 4 帧,防饿死下行)
         for (int i = 0; i < 4 && !s_stop; i++) {
             if (!s_up || xStreamBufferBytesAvailable(s_up) == 0) break;
@@ -306,6 +309,7 @@ static void qw_task(void *arg) {
     }
 
 out:
+    esp_task_wdt_delete(NULL);
     s_state = QW_CLOSING;
     if (tls) {
         ws_write_frame(tls, 0x8, NULL, 0);
