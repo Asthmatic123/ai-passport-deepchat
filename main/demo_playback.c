@@ -3,6 +3,7 @@
 // tjpgd(LVGL 自带,ChaN 许可头保留)流式解码 → 一条 MCU 行攒满 → v2 同款
 // 「整宽单行一次 draw、只写偶数屏行」落屏——与推流观感一致,不占画布不抢堆。
 #include "demo.h"
+#include "qwen_rt.h"
 #include "bsp_display.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -681,6 +682,12 @@ bool demo_playback_tick(void) {
     if (now < s_next_us) return false;
     s_next_us += 1000000 / PB_FPS;
     if (now - s_next_us > 3000000) s_next_us = now;
+
+    // 2026-11-26 爵爷令「通话时先关掉播片试试」:Qwen 会话期冻结视频帧解码/SPI 推屏,
+    // 让出 CPU 与内存总线(flash 取指/SPI DMA 与 WiFi 同总线相争,疑为上行吞吐塌缩之源)。
+    // 冻结仅跳帧解码:台词卡刷新(s_bub_force 在上方先行)与节拍重置照常,
+    // s_next_us 随动故恢复时无跳帧;s_frame 不动,恢复后从冻结帧续播。
+    if (qw_busy()) return false;
 
     if (s_mode) {                                         // 待机档:每帧只写动带 46 行(y90..135)
         int sig = demo_stream_ui_sig();                  // 选中/按下/六态/秒数 任一变化即重贴
