@@ -33,9 +33,9 @@
 #define QW_MODEL       "qwen-audio-3.1-realtime-flash"   // flash 档快且省;换 plus 改此一处
 #define QW_VOICE       "longanqian"   // 千问云文档用名(2026-11-25 PC PoC 实测通)
 #define QW_UP_CHUNK    1280             // 40ms @16k/16bit/mono,与 audio_task 20ms 节拍对开
-#define QW_PLAY_CAP    8192             // 下行 16k 播环 512ms(降采样后)
-#define QW_UPQ_CAP     (QW_UP_CHUNK * 8)  // 上行队列 320ms
-#define QW_RXBUF_CAP   6144             // WS 文本帧重组上限:音频 delta 帧 ~3K,两倍余量(原 16K 虚耗加剧碎片化,2026-11-26 六连败实证)
+#define QW_PLAY_CAP    4096             // 下行 16k 播环 256ms(512→256ms 为 TLS 验签峰值让路,2026-11-26 alloc4437 失败案)
+#define QW_UPQ_CAP     (QW_UP_CHUNK * 4)  // 上行队列 160ms(320→160ms 同上让路;网络拥塞时丢上行优于握手败)
+#define QW_RXBUF_CAP   4096             // WS 文本帧重组:音频 delta 帧 ~2.8K,超此截断丢弃(6144→4096 为验签峰值让路)
 #define QW_TXBUF_CAP   2560             // 上行 JSON 帧(1280B PCM→1708B b64+壳<200B)
 #define QW_TAIL_US     500000           // 播报尾护:播毕再门控 0.5s(官方示例同值)
 
