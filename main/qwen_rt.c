@@ -4,7 +4,7 @@
 // 防回声污染转写→防自激);本期无语音插话,要打断靠 speech_started 自动清播(门控正常时不会发生)。
 // 与 DeepSeek 链路互斥:开 qwen 会话须 ds 在 IDLE(demo_stream 调度保证)。
 //
-// 协议(阿里官方 2026-11 文档):wss://{wsid}.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=<m>,
+// 协议(千问云官方 2026-11-25,爵爷亲贴):wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime?model=<m>,
 // Bearer 认证;上行 PCM 16k/16bit/mono base64(input_audio_buffer.append);
 // 下行 PCM 24k(response.audio.delta),板内 3:2 降采样到 16k 播。
 //
@@ -30,7 +30,7 @@
 
 #define QW_HEAP_GUARD  48640            // 同 DS 实测:TLS 握手需 ~29K 连续,留足余量
 #define QW_MODEL       "qwen-audio-3.1-realtime-flash"   // flash 档快且省;换 plus 改此一处
-#define QW_VOICE       "longanqian_v3.1"
+#define QW_VOICE       "longanqian"   // 千问云文档用名(2026-11-25 PC PoC 实测通)
 #define QW_UP_CHUNK    1280             // 40ms @16k/16bit/mono,与 audio_task 20ms 节拍对开
 #define QW_PLAY_CAP    8192             // 下行 16k 播环 512ms(降采样后)
 #define QW_UPQ_CAP     (QW_UP_CHUNK * 8)  // 上行队列 320ms
@@ -58,9 +58,8 @@ extern void ds_hist_append(uint8_t role, const char *txt);
 // 纯读探key,不写 s_auth/s_host——组串只在 qw_open 建任务前一次性做,
 // 否则 UI 每帧调此函数会与 qw_task 读串数据竞争(判官审查 2026-11-25)。
 bool qw_ready(void) {
-    char k[128] = "", w[64] = "";
+    char k[128] = "";
     if (prov_get("qkey", k, sizeof(k)) <= 0 || !k[0]) return false;
-    if (prov_get("qwsid", w, sizeof(w)) <= 0 || !w[0]) return false;
     return true;
 }
 qw_state_t qw_state(void) { return s_state; }
@@ -275,7 +274,7 @@ static void qw_task(void *arg) {
             "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
             "\"input_audio_format\":\"pcm\",\"output_audio_format\":\"pcm\","
             "\"instructions\":\"%s\","
-            "\"turn_detection\":{\"type\":\"server_vad\",\"threshold\":0.5,\"silence_duration_ms\":800}}}",
+            "\"turn_detection\":{\"type\":\"server_vad\",\"threshold\":0.5,\"silence_duration_ms\":500}}}",
             QW_VOICE, esc);
         if (sl >= QW_TXBUF_CAP) { failmsg = "配置帧溢出"; goto out; }
         if (ws_send_text(tls, txbuf) != 0) { failmsg = "配置发送失败"; goto out; }
@@ -329,11 +328,10 @@ void qw_open(void) {
     }
     if (s_state != QW_IDLE) return;
     // 建任务前一次性组串:会话期 qw_ready 纯读,此二串无人再写,无竞态
-    char k[128] = "", w[64] = "";
+    char k[128] = "";
     prov_get("qkey", k, sizeof(k));
-    prov_get("qwsid", w, sizeof(w));
     snprintf(s_auth, sizeof(s_auth), "Bearer %s", k);
-    snprintf(s_host, sizeof(s_host), "%s.cn-beijing.maas.aliyuncs.com", w);
+    snprintf(s_host, sizeof(s_host), "cn-beijing.maas.qianwenaiapi.com");   // 千问云无空间ID,域名固定
     s_stop = false;
     memset(&s_rx, 0, sizeof(s_rx));          // 新 TCP 流帧边界重起,残态勿入新会话
     s_state = QW_CONNECTING;

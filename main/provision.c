@@ -140,7 +140,6 @@ static const char PAGE[] =
 "<span style='color:#aaa'>切走 WiFi 后本页会断开，属正常，重连即可。</span></li>"
 "<li><b>把 Key 粘贴到上面输入框。</b></li></ol></div><br>"
 "Qwen Key（可空，配了走实时语音）<br><input name=qkey placeholder='sk-...' style='width:95%'><br>"
-"Qwen 业务空间 ID（可空，w-开头）<br><input name=qwsid placeholder='w-xxxxxxxxxxxx' style='width:95%'><br>"
 "<label>人设提示词（留空=默认大肥鱼；改这里等于换角色）</label>"
 "@PERSONA@"
 "<p style='color:#888;margin:4px 0 12px'>上限约 340 字（1,023 字节），超长自动截断；"
@@ -205,7 +204,6 @@ static esp_err_t h_save(httpd_req_t *r) {
     if (form_get(body, "pass", v, P_VAL) > 0) prov_put("pass", v);
     if (form_get(body, "key",  v, P_VAL) > 0) prov_put("dkey", v);
     if (form_get(body, "qkey",  v, P_VAL) > 0) prov_put("qkey", v);    // 2026-11-25 qwen realtime
-    if (form_get(body, "qwsid", v, P_VAL) > 0) prov_put("qwsid", v);   // 业务空间 id(w-开头)
     if (form_get(body, "persona", v, P_VAL) >= 0) {      // 存在即处理:空=删键恢复默认
         char *t = v;
         while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
