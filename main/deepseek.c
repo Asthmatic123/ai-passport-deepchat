@@ -89,6 +89,12 @@ static void session_hist_reset(void) {     // 会话起头:一次性擦 16KB,之
     s_hist_len = 0;
 }
 
+// qwen_rt.c 复用入史与人物(2026-11-25 qwen realtime 落地):外衣不变,心脏可换
+static void hist_append(uint8_t role, const char *txt);
+static const char *sys_load(void);
+void ds_hist_append(uint8_t role, const char *txt) { hist_append(role, txt); }
+const char *ds_persona_text(void) { return sys_load(); }
+
 static void hist_append(uint8_t role, const char *txt) {   // role: 0=爵爷 1=鱼鱼
     static char clean[DS_TEXT_CAP + 64];  // static:免压 ds_task 栈。入史先剥 MD 标记,
                                           // 全屏文字页直读此史,不剥则页上仍见 ** ~~ 之类

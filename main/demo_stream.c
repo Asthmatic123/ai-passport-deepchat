@@ -9,6 +9,7 @@
 #include "bsp_audio.h"
 #include "bsp_battery.h"
 #include "deepseek.h"
+#include "qwen_rt.h"
 #include "ui_pixel.h"
 #include "esp_lcd_panel_ops.h"
 #include "driver/usb_serial_jtag.h"
@@ -68,6 +69,12 @@ static volatile int s_msg_from;              // 0=用户 1=agent(决定卡文字
 static volatile bool s_asr_got;              // 本轮 ASR 已出字(出字即上屏,勿等回复)
 static int64_t s_rec_t0;                     // 录音起点(算 02s)
 int demo_stream_ui_state(void) {
+    // qwen 会话优先(qw_ui_state:1听 2连/等 3播 → 卡态 1红/2青/5白)
+    int qs = qw_ui_state();
+    if (qs) {
+        if (!s_rec_t0) s_rec_t0 = esp_timer_get_time();
+        return qs == 3 ? 5 : (qs == 2 ? 2 : 1);
+    }
     ds_state_t st = ds_state();
     if (st == DS_REC) { if (!s_rec_t0) s_rec_t0 = esp_timer_get_time(); return 1; }
     s_rec_t0 = 0;
@@ -103,10 +110,11 @@ bool demo_stream_ui_text(char *buf, size_t cap) {
     if (!buf || cap < 2) return false;
 
 
+    int qs = qw_ui_state();
     switch (demo_stream_ui_state()) {
-    case 0: snprintf(buf, cap, "按住确定键说话"); break;   // 爵爷清单第 4 条:激活后要给明确提示
-    case 1: snprintf(buf, cap, "正在录音 %02d s", demo_stream_rec_secs()); break;
-    case 2: snprintf(buf, cap, "识别中 %ds", demo_stream_ui_secs()); break;   // 二-1:带秒数,在动
+    case 0: snprintf(buf, cap, qw_ready() ? "按确定键对话" : "按住确定键说话"); break;   // qwen 键备妥改 toggle 提示
+    case 1: snprintf(buf, cap, qs ? "聆听中 %02d s" : "正在录音 %02d s", demo_stream_rec_secs()); break;
+    case 2: snprintf(buf, cap, qs ? "连接中 %ds" : "识别中 %ds", demo_stream_ui_secs()); break;   // 二-1:带秒数,在动
     case 4: {                                      // 等久了要给解释与剩余预期,否则像卡死
         int left = 65 - demo_stream_ui_secs();     // 65s 为 THINK 看门狗兜底
         if (left < 0) left = 0;
@@ -291,7 +299,12 @@ static volatile bool s_ds_status_dirty;
 static void ds_ui_update(void) {
     const char *txt = "对话";
     uint32_t col = 0x505058;
-    switch (ds_state()) {
+    if (qw_busy()) {                        // qwen 会话优先(2026-11-25 toggle 终案)
+        int qs = qw_ui_state();
+        if (qs == 1)      { txt = "聆听中"; col = 0xFF5A5A; }
+        else if (qs == 3) { txt = "回答中"; col = 0x30C080; }
+        else              { txt = "连接中"; col = 0xFFB020; }
+    } else switch (ds_state()) {
     case DS_REC:   txt = "录音中"; col = 0xFF5A5A; break;   // 红:REC
     case DS_THINK: txt = strstr(s_ds_status, "识别") ? "识别中" : "思考中";
                    col = 0xFFB020; break;                   // 橙:上云两段
@@ -422,7 +435,7 @@ static void stream_task(void *arg) {
     int64_t last_ui = 0;
     while (s_run) {
         if (!st_done && s_wifi_ok) { st_done = true; ds_selftest(); }   // 等 IP 后静音走一遍 ASR
-        bool hold = s_page_on || ds_state() != DS_IDLE;
+        bool hold = s_page_on || ds_state() != DS_IDLE || qw_busy();
         demo_playback_hold(hold);
         if (hold_prev && !hold) demo_playback_touch();   // 对话/全屏页结束:2 分钟计时重起
         hold_prev = hold;
@@ -592,8 +605,10 @@ static void audio_task(void *arg) {
     uint32_t cur_sr = PLAY_SR;
     while (s_audio_run) {
         ds_state_t st = ds_state();
-        uint32_t want_sr = (st == DS_REC) ? MIC_SR : PLAY_SR;   // 录音 16k(mic 真值),余 24k(TTS 源)
-        if (want_sr != cur_sr && st != DS_PLAY) {              // 只在静默期切,句中切爆音
+        bool qw_on = qw_busy();
+        // qwen 会话期锁 16k(上行直通 mic);DS 录音 16k;余 24k(TTS/待机)
+        uint32_t want_sr = (st == DS_REC || qw_on) ? MIC_SR : PLAY_SR;
+        if (want_sr != cur_sr && st != DS_PLAY && !qw_playing()) {  // 只在静默期切,句中切爆音
             if (bsp_audio_set_format(want_sr, 16, 1) == ESP_OK) {
                 cur_sr = want_sr;
                 bsp_audio_set_volume((uint8_t)s_volume);
@@ -601,7 +616,34 @@ static void audio_task(void *arg) {
                 ESP_LOGW("stream", "audio set_format(%d) 失败(维持 %d)", (int)want_sr, (int)cur_sr);
             }
         }
-        if (st == DS_REC) {
+        if (qw_on) {
+            // ── Qwen realtime 通路(2026-11-25):mic 常读保 RX 队列不溢,帧交 qwen(门控在内) ──
+            if (bsp_audio_read(mic, AUDIO_CHUNK * 2) == ESP_OK)
+                qw_audio_tick(mic, AUDIO_CHUNK * 2, cur_sr);
+            // 下行:qw_play_drain 出 16k PCM,走与 DS 同一行缓冲/整块写/嘴型链
+            size_t n = qw_play_drain(s_ds_line + s_ds_tail, sizeof(s_ds_line) - s_ds_tail);
+            s_play_bytes += (uint32_t)n;
+            if (n >= 2) {
+                const int16_t *pcm = (const int16_t *)(s_ds_line + s_ds_tail);
+                int32_t acc = 0;
+                size_t ns = n / 2;
+                for (size_t i = 0; i < ns; i++) acc += (int32_t)pcm[i] * pcm[i];
+                uint32_t av = ns ? (uint32_t)(acc / (int32_t)ns) : 0;
+                uint8_t want = (av < 90000u) ? 0 :
+                               (av < 2250000u) ? 1 :
+                               (av < 16000000u) ? 2 : 3;
+                if (want > s_mouth_fi) s_mouth_fi = want;
+                else if (s_mouth_fi > 0) s_mouth_fi--;
+            }
+            s_ds_tail += n;
+            if (s_ds_tail >= AUDIO_BLK) {
+                size_t w = s_ds_tail - (s_ds_tail % AUDIO_BLK);
+                if (bsp_audio_write(s_ds_line, w) != ESP_OK)
+                    ESP_LOGW("stream", "audio write fail %u B", (unsigned)w);
+                memmove(s_ds_line, s_ds_line + w, s_ds_tail - w);
+                s_ds_tail -= w;
+            }
+        } else if (st == DS_REC) {
             if (bsp_audio_read(mic, AUDIO_CHUNK * 2) == ESP_OK) ds_feed_mic(mic, AUDIO_CHUNK * 2);
         } else if (st == DS_PLAY) {
             size_t n = ds_play_drain(s_ds_line + s_ds_tail, sizeof(s_ds_line) - s_ds_tail);
@@ -656,6 +698,7 @@ void demo_stream_exit(void) {
     s_run = false;
     if (s_page_on) ds_page_exit();        // 全页浏览在身则收掉(释放文档)
     ds_turn_abort();                   // DS 轮次在途则中止收尾
+    qw_close();                         // qwen 会话在途同收(2026-11-25)
     audio_stop();                       // 音频常开,退出页时停
     vTaskDelay(pdMS_TO_TICKS(100));   // 等 stream_task 退出
     if (s_scr) { lv_obj_delete(s_scr); s_scr = NULL; }
@@ -804,7 +847,17 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
     case UI_FOC_VOLP:                       // ②音量+:OK 单击 +10
         if (ev == BSP_BTN_CLICK) { s_volume = (s_volume >= 100) ? 100 : s_volume + 10; bsp_audio_set_volume((uint8_t)s_volume); }
         break;
-    case UI_FOC_CARD:                       // ③台词卡/Mic:按下说话,松开上云(按住说话制沿用)
+    case UI_FOC_CARD:                       // ③台词卡/Mic:qwen 会话优先 toggle;无 qwen 配置走 DS 按住说话
+        // 爵爷 2026-11-25 终案:Qwen realtime 为 toggle 式(按下开/再按关),与 DS 链路互斥;
+        // qkey 未配时退回 DS 按住说话原路,qwen 会话期间 DS 不起录(互斥防堆爆)。
+        if (qw_ready() || qw_busy()) {
+            if (ev == BSP_BTN_CLICK) {
+                if (qw_busy()) qw_close();
+                else if (ds_state() == DS_IDLE) qw_open();   // DS 在轮次中则不理(互斥)
+                else demo_stream_ds_notify(0, "DeepSeek轮次中,稍等");
+            }
+            break;
+        }
         if (ev == BSP_BTN_PRESS) {
             s_icon_pressed = true;
             // 爵爷 2026-11-24:只听 TTS 时打断(PLAY),请求思考中(THINK)不可掐——

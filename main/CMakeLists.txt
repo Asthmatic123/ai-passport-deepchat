@@ -8,6 +8,7 @@ idf_component_register(
          "pix_img.c"
          "demo_stream.c"
          "deepseek.c"
+         "qwen_rt.c"
          "demo_button.c"
          "demo_audio.c"
          "demo_battery.c"
