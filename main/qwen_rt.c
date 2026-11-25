@@ -32,11 +32,11 @@
 #define QW_HEAP_GUARD  25600            // 握手最大单块=inbuf 8192;峰值合计~20-25K(原 48640 无据,2026-11-26 实测碎片化下屡拒,降为务实门槛)
 #define QW_MODEL       "qwen-audio-3.1-realtime-flash"   // flash 档快且省;换 plus 改此一处
 #define QW_VOICE       "longanqian"   // 千问云文档用名(2026-11-25 PC PoC 实测通)
-#define QW_UP_CHUNK    1280             // 40ms @16k/16bit/mono,与 audio_task 20ms 节拍对开
+#define QW_UP_CHUNK    2560             // 80ms @16k/16bit/mono:帧壳(WS+TLS record)开销减半,2026-11-26 上行发送失败案实证小帧吞吐不敷;500ms vad 判尾远长于 80ms,实时性无损
 #define QW_PLAY_CAP    4096             // 下行 16k 播环 256ms(512→256ms 为 TLS 验签峰值让路,2026-11-26 alloc4437 失败案)
-#define QW_UPQ_CAP     (QW_UP_CHUNK * 4)  // 上行队列 160ms(320→160ms 同上让路;网络拥塞时丢上行优于握手败)
+#define QW_UPQ_CAP     (QW_UP_CHUNK * 4)  // 上行队列 320ms(80ms×4)
 #define QW_RXBUF_CAP   4096             // WS 文本帧重组:音频 delta 帧 ~2.8K,超此截断丢弃(6144→4096 为验签峰值让路)
-#define QW_TXBUF_CAP   2560             // 上行 JSON 帧(1280B PCM→1708B b64+壳<200B)
+#define QW_TXBUF_CAP   4096             // 上行 JSON 帧(2560B PCM→3416B b64+壳<200B);兼纳 session.update ~2K
 #define QW_TAIL_US     500000           // 播报尾护:播毕再门控 0.5s(官方示例同值)
 
 static const char *TAG = "qwen";
