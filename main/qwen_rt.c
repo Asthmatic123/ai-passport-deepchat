@@ -53,6 +53,8 @@ static volatile bool s_responding;
 static int64_t s_gate_until;            // 门控截止(us):最近音频增量 + 尾护
 static volatile bool s_user_hold;       // 按住 OK 中:UI 线程写,audio/qw_task 读
 static volatile bool s_cancel_req;      // 按住沿置位,qw_task 消费后发 response.cancel(单写者原则)
+static volatile uint32_t s_audio_gen;   // 打断代数:qw_hold/speech_started 自增,流在途残音照此弃(2026-11-26 僵尸音根修)
+static volatile bool s_suppress;        // 打断后弃音中:整帧直解路径照此吞(流式路径用 s_stream_gen 自查);response.done 落地解封
 static StreamBufferHandle_t s_play;
 static StreamBufferHandle_t s_up;
 static volatile bool s_playing;
@@ -94,8 +96,12 @@ void qw_hold(bool on) {
     if (on && !s_user_hold && s_state == QW_ACTIVE) {
         if (s_play) xStreamBufferReset(s_play);
         s_play_primed = false;
+        s_audio_gen++;                  // 在途残音(服务端已发出的 delta)照此代弃,不清则僵尸音续播(2026-11-26 实测)
+        s_suppress = true;              // 整帧直解路径同步弃,response.done 落地解封
+        s_responding = false;           // 当前回复已废,门控/播放态同步归位
         s_cancel_req = true;
         s_user_hold = true;
+        ESP_LOGI(TAG, "按住打断按下:清播+cancel+放开上行 gen=%u", (unsigned)s_audio_gen);
     } else if (!on) {
         s_user_hold = false;
     }
@@ -193,6 +199,7 @@ static void push_audio_b64(const char *b64, size_t n, int *st, uint32_t *acc) {
     }
 }
 
+static uint32_t s_stream_gen;           // 本流捕获的打断代:代变即弃(cancel 后服务端在途残音,2026-11-26 僵尸音根修)
 static void on_ws_body_chunk(void *cb_ctx, const char *buf, size_t len, bool final) {
     (void)cb_ctx;
     const char *start = NULL;
@@ -202,6 +209,7 @@ static void on_ws_body_chunk(void *cb_ctx, const char *buf, size_t len, bool fin
         const char *p = strstr(buf, "\"delta\":\"");
         if (!p) return;
         s_aud_stream_on = true;
+        s_stream_gen = s_audio_gen;
         s_b64_st = 0; s_b64_acc = 0; s_has_odd = false;
         s_responding = true;
         s_gate_until = esp_timer_get_time() + QW_TAIL_US;
@@ -213,7 +221,8 @@ static void on_ws_body_chunk(void *cb_ctx, const char *buf, size_t len, bool fin
     if (start < end_buf) {
         const char *q = memchr(start, '"', (size_t)(end_buf - start));
         size_t blen = q ? (size_t)(q - start) : (size_t)(end_buf - start);
-        if (blen > 0) push_audio_b64(start, blen, &s_b64_st, &s_b64_acc);
+        if (blen > 0 && s_stream_gen == s_audio_gen) push_audio_b64(start, blen, &s_b64_st, &s_b64_acc);
+        else if (blen > 0) s_aud_drop += blen;   // 代变残音:照吞照弃,勿入播环
         if (q) { s_aud_stream_on = false; s_has_odd = false; }
     }
     if (final) { s_aud_stream_on = false; s_has_odd = false; }
@@ -234,6 +243,7 @@ static void handle_event(esp_tls_t *tls, char *js) {
         if (!end) s_aud_trunc++;
         if (blen > s_aud_maxb) s_aud_maxb = blen;
         if (blen < 8) return;
+        if (s_suppress) { s_aud_drop += blen; return; }   // 打断后残音:照吞照弃(等 response.done 落地)
         s_responding = true;
         s_gate_until = esp_timer_get_time() + QW_TAIL_US;
         int st = 0; uint32_t acc = 0; s_has_odd = false;
@@ -251,9 +261,15 @@ static void handle_event(esp_tls_t *tls, char *js) {
         ESP_LOGW(TAG, "speech_started: 播放被打断(疑回声漏/插话)");
         return;
     }
-    if (!strcmp(t, "response.created")) { s_responding = true; s_aud_in = 0; s_aud_drop = 0; s_aud_trunc = 0; s_aud_maxb = 0; s_play_primed = false; s_has_odd = false; memset(&s_rs, 0, sizeof(s_rs)); return; }
+    if (!strcmp(t, "response.created")) {
+        // 新回复落地:打断弃音到此为止——注意顺序:cancel 的 done 与 created 可能邻近,
+        // 服务端协议保证 cancelled 回复的 done 先发,新回复 created 后到,故此处解封安全。
+        s_suppress = false;
+        s_responding = true; s_aud_in = 0; s_aud_drop = 0; s_aud_trunc = 0; s_aud_maxb = 0; s_play_primed = false; s_has_odd = false; memset(&s_rs, 0, sizeof(s_rs)); return;
+    }
     if (!strcmp(t, "response.done"))    {
         s_responding = false;
+        s_suppress = false;             // cancelled 回复 done 落地:残音弃毕解封(新回复未起时静默无妨)
         ESP_LOGI(TAG, "tts done in=%u drop=%u trunc=%u maxb=%u",
                  (unsigned)s_aud_in, (unsigned)s_aud_drop, (unsigned)s_aud_trunc, (unsigned)s_aud_maxb);
         return;

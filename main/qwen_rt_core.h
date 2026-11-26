@@ -61,21 +61,24 @@ static inline size_t qw_b64_dec(const char *in, size_t n, uint8_t *out, size_t c
     return o;
 }
 
-// ── 24k→16k 降采样(3:2,跨块流式,17 阶 FIR 抗混叠) ──
-// 2026-11-26 音质案根修:原三点加权无低通,24k 源 8-12kHz 语音分量(唇齿音)折叠回
-// 低频成「糊/毛刺」——对比 DS TTS 24k 直通干净即此证。今换 Blackman 窗 sinc FIR:
-// fc 6.8kHz,17 阶,Q15 定点(系数 python 离线算,见下注释);9.6kHz 混叠中心 -35dB、
-// 11k -98dB、通带 4k 内 -0.2dB。相位0(h0)整数对齐对称,相位1(h1)+0.5 样本偏移。
-// 成本:16k×17 乘加/秒≈0.2% CPU。首尾边缘以 pend 补零,瞬态 <1ms 不可闻。
-typedef struct { int16_t ring[64]; uint32_t end; uint32_t next; } qw_rs2_t;
-// ring:全局样本流环形缓存(64 深 > 窗宽 17 + 单块增量),end=下一写入全局号,
-// next=下一待组头全局号(恒 3 倍数相位)。全局号 g 取 ring[g & 63]。
-static const int16_t QW_FIR_H0[17] = { 0,-2,-110,179,659,-1560,-1641,9575,18568,9575,-1641,-1560,659,179,-110,-2,0 };
-static const int16_t QW_FIR_H1[17] = { 0,-20,-46,400,-54,-2271,2481,15457,16470,3010,-3167,-88,791,-119,-91,15,0 };
+// ── 24k→16k 降采样(3:2,跨块流式,49 阶 FIR 抗混叠) ──
+// 2026-11-26 音质案根修:原三点加权无低通,24k 源 8-12kHz 折叠回低频成糊。
+// 首版 17 阶 FIR 两虫:①H1 系-0.5样本错位(应+1.5 分数延迟),输出对时距抖动,
+// 单音输入折出镜像杂散(5500Hz→2500Hz 巨峰,爵爷所闻「更尖锐杂音」正根);
+// ②17 阶过渡带太宽,6.5-7kHz 只压 5-12dB,混叠未除根。今改 49 阶(fc 6.5kHz):
+// 6kHz 混叠 2.3%、9k 全压、通带 5k 内 -0.1dB。H1 经 python 分数延迟 sinc
+// (delay=+1.5)正确生成。成本 16k×49 乘加/秒≈0.6% CPU。
+typedef struct { int16_t ring[128]; uint32_t end; uint32_t next; } qw_rs2_t;
+// ring:全局样本流环形缓存(128 深 > 窗宽 49 + 单块增量 + 前瞻 25),end=下一写入
+// 全局号,next=下一待组头全局号(恒 3 倍数相位)。全局号 g 取 ring[g & 127]。
+#define QW_FIR_TAPS 49
+#define QW_FIR_HALF 24
+static const int16_t QW_FIR_H0[QW_FIR_TAPS] = { 0,1,-1,-7,7,19,-27,-35,73,46,-159,-29,296,-50,-484,246,711,-638,-951,1386,1164,-3015,-1312,10268,17749,10268,-1312,-3015,1164,1386,-951,-638,711,246,-484,-50,296,-29,-159,46,73,-35,-27,19,7,-7,-1,1,0 };
+static const int16_t QW_FIR_H1[QW_FIR_TAPS] = { 0,-1,2,4,-12,-7,35,4,-79,22,143,-90,-222,228,292,-466,-311,831,213,-1362,113,2168,-946,-3775,3925,15822,15492,3683,-3395,-815,1787,89,-1025,153,567,-201,-285,169,124,-112,-42,61,8,-27,1,8,-1,-1,0 };
 
 static inline int16_t qw_fir_dot(const int16_t *x, const int16_t *h) {
     int32_t acc = 0;
-    for (int i = 0; i < 17; i++) acc += (int32_t)x[i] * h[i];
+    for (int i = 0; i < QW_FIR_TAPS; i++) acc += (int32_t)x[i] * h[i];
     acc = (acc + 16384) >> 15;
     if (acc > 32767) acc = 32767;
     if (acc < -32768) acc = -32768;
@@ -85,18 +88,18 @@ static inline int16_t qw_fir_dot(const int16_t *x, const int16_t *h) {
 static inline size_t qw_rs24_16(const int16_t *in, size_t nin, int16_t *out, size_t cap,
                                 qw_rs2_t *s) {
     // 环形全局坐标,跨块错位虫从根消。边追加边消费:每写一样本即尽力出组,
-    // 未读跨度 end-next 恒 ≤ ~12(+回看 8 < 64 环深),单块再大亦不绕环自覆。
-    // 窗 [next-8, next+8] 全按全局号取环,越流界(负号或未到)补零。
-    // 前瞻门:窗右沿 next+8 >= end 则停等下块——与整块一次喂逐比特一致(host oracle 实证)。
+    // 未读跨度 end-next 恒 ≤ ~28(+回看 24 < 128 环深),单块再大亦不绕环自覆。
+    // 窗 [next-24, next+24] 全按全局号取环,越流界(负号或未到)补零。
+    // 前瞻门:窗右沿 next+24 >= end 则停等下块——与整块一次喂逐比特一致(host oracle 实证)。
     size_t o = 0;
-    int16_t win[17];
+    int16_t win[QW_FIR_TAPS];
     for (size_t i = 0; i < nin; i++) {
-        s->ring[s->end & 63] = in[i];
+        s->ring[s->end & 127] = in[i];
         s->end++;
-        while (o + 2 <= cap && (uint32_t)(s->next + 8) < s->end) {
-            for (int k = 0; k < 17; k++) {
-                int64_t gpos = (int64_t)s->next - 8 + k;
-                win[k] = (gpos >= 0 && (uint32_t)gpos < s->end) ? s->ring[(uint32_t)gpos & 63] : 0;
+        while (o + 2 <= cap && (uint32_t)(s->next + QW_FIR_HALF) < s->end) {
+            for (int k = 0; k < QW_FIR_TAPS; k++) {
+                int64_t gpos = (int64_t)s->next - QW_FIR_HALF + k;
+                win[k] = (gpos >= 0 && (uint32_t)gpos < s->end) ? s->ring[(uint32_t)gpos & 127] : 0;
             }
             out[o++] = qw_fir_dot(win, QW_FIR_H0);
             out[o++] = qw_fir_dot(win, QW_FIR_H1);
