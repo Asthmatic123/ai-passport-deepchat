@@ -56,46 +56,53 @@ static inline size_t qw_b64_dec(const char *in, size_t n, uint8_t *out, size_t c
         uint32_t a = *acc << (6 * (4 - valid));    // 左对齐到 24 位
         out[o++] = (uint8_t)(a >> 16);
         if (valid >= 3 && o < cap) out[o++] = (uint8_t)(a >> 8);
+        *st = 0; *acc = 0;
     }
     return o;
 }
 
-// ── 24k→16k 降采样(3:2,跨块流式,相位累进法) ──
-// 输入位置按 1.5 步进,pos 恒属 {0, 0.5, 1} 三相位循环;线性插值。
-// shortcut: 无抗混叠低通,16k 语音带宽内可忽略;升级点=4 点 sinc,真机听出高频毛刺再换。
-typedef struct { int16_t pend[3]; int npend; } qw_rs2_t;
-// 更简单正确的做法:拼接 carry+in 为连续流后按 3 分组,组内出 2,组外残 0~2 入 carry。
-// 因 3 与 2 互质、组头严格对齐样本流,不存在相位漂移。线性插值取组内三点加权。
+// ── 24k→16k 降采样(3:2,跨块流式,17 阶 FIR 抗混叠) ──
+// 2026-11-26 音质案根修:原三点加权无低通,24k 源 8-12kHz 语音分量(唇齿音)折叠回
+// 低频成「糊/毛刺」——对比 DS TTS 24k 直通干净即此证。今换 Blackman 窗 sinc FIR:
+// fc 6.8kHz,17 阶,Q15 定点(系数 python 离线算,见下注释);9.6kHz 混叠中心 -35dB、
+// 11k -98dB、通带 4k 内 -0.2dB。相位0(h0)整数对齐对称,相位1(h1)+0.5 样本偏移。
+// 成本:16k×17 乘加/秒≈0.2% CPU。首尾边缘以 pend 补零,瞬态 <1ms 不可闻。
+typedef struct { int16_t ring[64]; uint32_t end; uint32_t next; } qw_rs2_t;
+// ring:全局样本流环形缓存(64 深 > 窗宽 17 + 单块增量),end=下一写入全局号,
+// next=下一待组头全局号(恒 3 倍数相位)。全局号 g 取 ring[g & 63]。
+static const int16_t QW_FIR_H0[17] = { 0,-2,-110,179,659,-1560,-1641,9575,18568,9575,-1641,-1560,659,179,-110,-2,0 };
+static const int16_t QW_FIR_H1[17] = { 0,-20,-46,400,-54,-2271,2481,15457,16470,3010,-3167,-88,791,-119,-91,15,0 };
+
+static inline int16_t qw_fir_dot(const int16_t *x, const int16_t *h) {
+    int32_t acc = 0;
+    for (int i = 0; i < 17; i++) acc += (int32_t)x[i] * h[i];
+    acc = (acc + 16384) >> 15;
+    if (acc > 32767) acc = 32767;
+    if (acc < -32768) acc = -32768;
+    return (int16_t)acc;
+}
+
 static inline size_t qw_rs24_16(const int16_t *in, size_t nin, int16_t *out, size_t cap,
                                 qw_rs2_t *s) {
-    // 视图:pend[0..npend) + in[0..nin)
-    size_t total = (size_t)s->npend + nin;
-    size_t groups = total / 3;
+    // 环形全局坐标,跨块错位虫从根消。边追加边消费:每写一样本即尽力出组,
+    // 未读跨度 end-next 恒 ≤ ~12(+回看 8 < 64 环深),单块再大亦不绕环自覆。
+    // 窗 [next-8, next+8] 全按全局号取环,越流界(负号或未到)补零。
+    // 前瞻门:窗右沿 next+8 >= end 则停等下块——与整块一次喂逐比特一致(host oracle 实证)。
     size_t o = 0;
-    for (size_t g = 0; g < groups; g++) {
-        int16_t x[3];
-        for (int k = 0; k < 3; k++) {
-            size_t j = g * 3 + k;
-            x[k] = (j < (size_t)s->npend) ? s->pend[j] : in[j - s->npend];
+    int16_t win[17];
+    for (size_t i = 0; i < nin; i++) {
+        s->ring[s->end & 63] = in[i];
+        s->end++;
+        while (o + 2 <= cap && (uint32_t)(s->next + 8) < s->end) {
+            for (int k = 0; k < 17; k++) {
+                int64_t gpos = (int64_t)s->next - 8 + k;
+                win[k] = (gpos >= 0 && (uint32_t)gpos < s->end) ? s->ring[(uint32_t)gpos & 63] : 0;
+            }
+            out[o++] = qw_fir_dot(win, QW_FIR_H0);
+            out[o++] = qw_fir_dot(win, QW_FIR_H1);
+            s->next += 3;
         }
-        if (o + 2 > cap) {
-            // 输出满:未消费组整体转入 pend(含本组),丢音防堵
-            size_t used = g * 3;
-            size_t rem = total - used;
-            for (size_t j = used; j < total && j - used < 3; j++)
-                s->pend[j - used] = (j < (size_t)s->npend) ? s->pend[j] : in[j - s->npend];
-            s->npend = (int)((rem < 3) ? rem : 3);
-            return o;
-        }
-        out[o++] = x[0];
-        out[o++] = (int16_t)(((int32_t)x[0] + 2 * (int32_t)x[1] + (int32_t)x[2]) / 4);
     }
-    // 残部(0~2 样本)入 pend
-    size_t used = groups * 3;
-    int np = 0;
-    for (size_t j = used; j < total; j++)
-        s->pend[np++] = (j < (size_t)s->npend) ? s->pend[j] : in[j - s->npend];
-    s->npend = np;
     return o;
 }
 
@@ -114,13 +121,16 @@ typedef struct {
     bool fin; uint8_t op;
     size_t pl, pl_got;                    // 本帧载荷总长/已收
     size_t mlen;                          // 本消息已入 buf 字节(跨分片)
+    bool streamed;                        // 本消息已触发流式分块回调
     uint8_t ctrl[125]; size_t ctrl_got;   // ping 载荷(回 pong 用)
 } qw_ws_t;
-// 返回:>0 完整文本/二进制消息长度,0=无完整帧(*would_block 置真=因读超时),-1=连接死。
-static inline int qw_ws_recv(qw_ws_t *s,
-                             int (*reader)(void *ctx, uint8_t *dst, size_t want),
-                             int (*writer)(void *ctx, const uint8_t *src, size_t len),
-                             void *ctx, char *buf, size_t cap, bool *would_block) {
+// 返回:>0 完整文本/二进制消息长度,0=无完整帧(*would_block 置真=因读超时)或已由 on_body 流式消费,-1=连接死。
+static inline int qw_ws_recv_ex(qw_ws_t *s,
+                                int (*reader)(void *ctx, uint8_t *dst, size_t want),
+                                int (*writer)(void *ctx, const uint8_t *src, size_t len),
+                                void *ctx, char *buf, size_t cap, bool *would_block,
+                                void (*on_body)(void *cb_ctx, const char *buf, size_t len, bool final),
+                                void *cb_ctx) {
     *would_block = false;
     for (int steps = 0; steps < 256; steps++) {
         // ①帧头未齐:逐段续收
@@ -150,7 +160,7 @@ static inline int qw_ws_recv(qw_ws_t *s,
             s->pl_got = 0;
             s->ctrl_got = 0;
             if (s->op == 0x8) return -1;           // close
-            if (s->op == 0x1 || s->op == 0x2) s->mlen = 0;   // 新数据消息起点
+            if (s->op == 0x1 || s->op == 0x2) { s->mlen = 0; s->streamed = false; }   // 新数据消息起点
             else if (s->op != 0x0 && s->op != 0x9 && s->op != 0xA) s->op = 0xF;  // 未知:吸收丢弃
             if (s->pl == 0) goto frame_done;
         }
@@ -158,6 +168,12 @@ static inline int qw_ws_recv(qw_ws_t *s,
         {
             size_t left = s->pl - s->pl_got;
             bool data = (s->op == 0x0 || s->op == 0x1 || s->op == 0x2);
+            if (data && on_body && s->mlen >= cap - 1) {
+                buf[s->mlen] = 0;
+                on_body(cb_ctx, buf, s->mlen, false);
+                s->mlen = 0;
+                s->streamed = true;
+            }
             size_t room = data && s->mlen < cap - 1 ? cap - 1 - s->mlen : 0;
             uint8_t dump[256];
             uint8_t *dst = dump;
@@ -188,8 +204,19 @@ frame_done:
             size_t len = s->mlen;
             buf[len] = 0;
             s->mlen = 0;
+            if (s->streamed) {
+                s->streamed = false;
+                if (on_body) on_body(cb_ctx, buf, len, true);
+                return 0;
+            }
             return len ? (int)len : 0;                  // 空消息按无数据
         }
     }
     return -1;                            // 帧风暴(256 步无一拍让出)
+}
+static inline int qw_ws_recv(qw_ws_t *s,
+                             int (*reader)(void *ctx, uint8_t *dst, size_t want),
+                             int (*writer)(void *ctx, const uint8_t *src, size_t len),
+                             void *ctx, char *buf, size_t cap, bool *would_block) {
+    return qw_ws_recv_ex(s, reader, writer, ctx, buf, cap, would_block, NULL, NULL);
 }

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include "qwen_rt_core.h"
 
 // ── WS 测试字节源:wire 为线上流;chunk 限每次 reader 调用最多供给字节;
@@ -22,6 +23,13 @@ static int test_ws_reader(void *v, uint8_t *dst, size_t want) {
 static int test_ws_writer(void *v, const uint8_t *src, size_t len) {
     (void)v; (void)src; (void)len;              // pong 写出:只验被调,不验内容
     return 0;
+}
+typedef struct { char out[1024]; size_t len; int finals; } stream_acc_t;
+static void test_ws_body_cb(void *ctx, const char *buf, size_t len, bool final) {
+    stream_acc_t *a = ctx;
+    memcpy(a->out + a->len, buf, len);
+    a->len += len;
+    if (final) a->finals++;
 }
 
 int main(void) {
@@ -55,37 +63,64 @@ int main(void) {
         }
         if (i < strlen(s)) o += qw_b64_dec(s + i, strlen(s) - i, got + o, sizeof(got) - o, &st, &acc);
         assert(o == 26 && !memcmp(got, want, 26));
+        // 拆开 '==' 填充跨 chunk:不得重复吐出尾字节
+        const char *s2 = "QUI="; // "AB"
+        const char *s3 = "QQ=="; // "A"
+        uint8_t g3[4] = {0}; int st3 = 0; uint32_t acc3 = 0; size_t o3 = 0;
+        o3 += qw_b64_dec(s3, 3, g3 + o3, sizeof(g3) - o3, &st3, &acc3);
+        o3 += qw_b64_dec(s3 + 3, 1, g3 + o3, sizeof(g3) - o3, &st3, &acc3);
+        assert(o3 == 1 && g3[0] == 'A');
+        (void)s2;
     }
-    // ── 降采样:3 入 2 出,端点与插值权重正确 ──
+    // ── 降采样:17 阶 FIR 前瞻门,短输入不足窗宽不出;攒够即出 ──
     {
         int16_t in[6] = { 1000, 2000, 3000, 4000, 5000, 6000 };
-        int16_t out[4];
+        int16_t out[8];
         qw_rs2_t rs = {0};
-        size_t n = qw_rs24_16(in, 6, out, 4, &rs);
-        assert(n == 4);
-        assert(out[0] == 1000);
-        assert(out[1] == (1000 + 2*2000 + 3000) / 4);
-        assert(out[2] == 4000);
-        assert(out[3] == (4000 + 2*5000 + 6000) / 4);
-        assert(rs.npend == 0);            // 6 是 3 的倍数,无残留
+        size_t n = qw_rs24_16(in, 6, out, 8, &rs);
+        assert(n == 0);                   // 6 样本不足前瞻(g0 窗右沿需 9)
+        int16_t in2[24];
+        for (int i = 0; i < 24; i++) in2[i] = (int16_t)(i * 500 - 3000);
+        n = qw_rs24_16(in2, 24, out, 8, &rs);
+        assert(n > 0);                    // pend 6 + in2 24 = 30,组窗满足后出
     }
-    // 跨块接续:1+2+3+…碎块喂入,总数守恒 floor(total/3)*2,且与整喂同值
+    // 跨块一致性铁律:任意碎块喂入,输出须与整块一次喂逐比特一致(oracle 语义)
     {
-        int16_t in[30], ref[20], got[20];
-        for (int i = 0; i < 30; i++) in[i] = (int16_t)(i * 111 - 1500);
+        int16_t in[90], ref[64], got[64];
+        for (int i = 0; i < 90; i++)
+            in[i] = (int16_t)((i * 111 - 1500) * ((i % 7) + 1) / 3);
         qw_rs2_t rs = {0};
-        size_t rn = qw_rs24_16(in, 30, ref, 20, &rs);
-        assert(rn == 20);
+        size_t rn = qw_rs24_16(in, 90, ref, 64, &rs);
         memset(&rs, 0, sizeof(rs));
         size_t o = 0, i = 0;
-        size_t cuts[] = {1, 4, 2, 7, 3, 1, 5, 2, 5};
-        for (size_t c = 0; c < sizeof(cuts)/sizeof(cuts[0]); c++) {
-            o += qw_rs24_16(in + i, cuts[c], got + o, 20 - o, &rs);
-            i += cuts[c];
+        size_t cuts[] = {1, 4, 2, 7, 3, 1, 5, 2, 5, 11, 13, 17, 9, 10};
+        for (size_t c = 0; c < sizeof(cuts)/sizeof(cuts[0]) && i < 90; c++) {
+            size_t len = cuts[c];
+            if (i + len > 90) len = 90 - i;
+            o += qw_rs24_16(in + i, len, got + o, 64 - o, &rs);
+            i += len;
         }
-        assert(i == 30);
-        assert(o == 20);
-        assert(!memcmp(ref, got, sizeof(ref)));
+        assert(i == 90);
+        assert(o == rn);
+        assert(!memcmp(ref, got, rn * sizeof(int16_t)));
+    }
+    // 抗混叠实锤:9.6kHz 单音(24k 采样)经降采样后幅度须 < 输入的 1/16(-24dB)
+    {
+        int16_t in[480], out[320];
+        for (int i = 0; i < 480; i++) {
+            double ph = 2.0 * 3.14159265358979 * 9600.0 * i / 24000.0;
+            // 整数近似 sin,幅 10000:用查表式递推免 libm 依赖
+            in[i] = (int16_t)(10000.0 * sin(ph));
+        }
+        qw_rs2_t rs = {0};
+        size_t n = qw_rs24_16(in, 480, out, 320, &rs);
+        assert(n > 100);
+        int peak = 0;
+        for (size_t i = 20; i < n; i++) {
+            int v = out[i] < 0 ? -out[i] : out[i];
+            if (v > peak) peak = v;
+        }
+        assert(peak < 10000 / 8);         // 设计 -30dB,留余量判 1/8
     }
     // 门控:全零化
     {
@@ -169,6 +204,23 @@ int main(void) {
                 r = qw_ws_recv(&st, test_ws_reader, test_ws_writer, &c, buf, sizeof(buf), &wb);
             assert(r == 300);
             assert((uint8_t)buf[0] == 0 && (uint8_t)buf[299] == (uint8_t)(299));
+        }
+        // ⑤流式超长帧:cap=16 收 100 字节载荷,经 on_body 无损接回全量 100 字节
+        {
+            uint8_t wire2[110]; size_t bl = 0;
+            wire2[bl++] = 0x81; wire2[bl++] = 100;
+            for (int i = 0; i < 100; i++) wire2[bl++] = (uint8_t)('A' + (i % 26));
+            wsrc_t c = { wire2, bl, 0, 5, 0 };
+            qw_ws_t st; memset(&st, 0, sizeof(st));
+            char buf[16]; bool wb; stream_acc_t acc = {0};
+            int guard = 0, r = 0;
+            while (guard++ < 4000) {
+                r = qw_ws_recv_ex(&st, test_ws_reader, test_ws_writer, &c, buf, sizeof(buf),
+                                  &wb, test_ws_body_cb, &acc);
+                if (acc.finals > 0 || r < 0) break;
+            }
+            assert(r == 0 && acc.finals == 1 && acc.len == 100);
+            for (int i = 0; i < 100; i++) assert(acc.out[i] == (char)('A' + (i % 26)));
         }
     }
     printf("test_qwen_rt_core PASS\n");

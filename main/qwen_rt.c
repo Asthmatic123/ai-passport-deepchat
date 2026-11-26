@@ -24,6 +24,7 @@
 #include "lwip/sockets.h"
 #include "lwip/tcp.h"
 #include "lwip/stats.h"
+#include <sys/ioctl.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
@@ -35,9 +36,9 @@
 #define QW_MODEL       "qwen-audio-3.1-realtime-flash"   // flash 档快且省;换 plus 改此一处
 #define QW_VOICE       "longanqian"   // 千问云文档用名(2026-11-25 PC PoC 实测通)
 #define QW_UP_CHUNK    2560             // 80ms @16k/16bit/mono:帧壳(WS+TLS record)开销减半,2026-11-26 上行发送失败案实证小帧吞吐不敷;500ms vad 判尾远长于 80ms,实时性无损
-#define QW_PLAY_CAP    4096             // 下行 16k 播环 256ms(512→256ms 为 TLS 验签峰值让路,2026-11-26 alloc4437 失败案)
+#define QW_PLAY_CAP    6144             // 下行 16k 播环 192ms(流式解码省出 RXBUF 4K 后让出 2K)
 #define QW_UPQ_CAP     (QW_UP_CHUNK * 2)  // 上行队列 160ms(80ms×2):整帧+NODELAY 后排空极快,320ms 过奢徒占 arena(2026-11-26)
-#define QW_RXBUF_CAP   4096             // WS 文本帧重组:音频 delta 帧 ~2.8K,超此截断丢弃(6144→4096 为验签峰值让路)
+#define QW_RXBUF_CAP   4096             // WS 文本帧缓冲 4K;超长 audio.delta 由 on_body 流式分段解码,绝不截断
 #define QW_TXBUF_CAP   4096             // 上行 JSON 帧(2560B PCM→3416B b64+壳<200B);兼纳 session.update ~2K
 #define QW_TAIL_US     500000           // 播报尾护:播毕再门控 0.5s(官方示例同值)
 
@@ -51,12 +52,17 @@ static int64_t s_gate_until;            // 门控截止(us):最近音频增量 +
 static StreamBufferHandle_t s_play;
 static StreamBufferHandle_t s_up;
 static volatile bool s_playing;
+static size_t s_aud_in, s_aud_drop, s_aud_trunc, s_aud_maxb;
+static bool s_play_primed;
+static bool s_aud_stream_on;
+static int  s_b64_st;
+static uint32_t s_b64_acc;
 // 2026-11-26 内存碎片根修:mbedtls 握手把堆打成筛子(inbuf 8K+cert+session 碎块遍布,
 // steady ~22K 永不收缩),握毕 maxblk 16K 竟容不下 4K 流环。对策=大对象先钉:
 // 握手前先分 arena 供两流环存储(xStreamBufferCreateStatic),碎块任其散落余隙。
-static uint8_t *s_arena;                        // play 存储 [0,4096) + up 存储 [4096,4096+QW_UPQ_CAP)
+static uint8_t *s_arena;                        // play [0,4096) + up [4096,9216) + rxbuf [9216,13312)
 static StaticStreamBuffer_t s_play_sb, s_up_sb;
-#define QW_ARENA_CAP  (QW_PLAY_CAP + QW_UPQ_CAP)
+#define QW_ARENA_CAP  (QW_PLAY_CAP + QW_UPQ_CAP + QW_RXBUF_CAP)
 
 extern int  prov_get(const char *key, char *buf, size_t cap);
 extern const char *ds_persona_text(void);
@@ -108,7 +114,7 @@ static int ws_write_frame(esp_tls_t *tls, uint8_t opcode, const uint8_t *pl, siz
     while (off < total) {
         int r = esp_tls_conn_write(tls, s_framebuf + off, total - off);
         if (r <= 0) {
-            ESP_LOGW("qwen", "wrf r=%d off=%u tot=%u", r, (unsigned)off, (unsigned)total);
+            ESP_LOGW("qwen", "wrf r=%d errno=%d off=%u tot=%u", r, errno, (unsigned)off, (unsigned)total);
             return -1;
         }
         off += (size_t)r;
@@ -138,40 +144,102 @@ static bool json_str(const char *js, const char *key, char *out, size_t cap) {
     return o > 0;
 }
 
-// ── 事件处理(qw_task 单线程上下文) ──
 static qw_rs2_t s_rs;
+static uint8_t s_pcm_odd;
+static bool s_has_odd;
+static void push_audio_b64(const char *b64, size_t n, int *st, uint32_t *acc) {
+    static uint8_t pcm24[2048];
+    static int16_t pcm16[1024];
+    size_t off = 0;
+    while (off < n) {
+        size_t chunk = n - off;
+        if (chunk > 2048) chunk = 2048;
+        size_t pre = s_has_odd ? 1 : 0;
+        if (pre) pcm24[0] = s_pcm_odd;
+        size_t got = pre + qw_b64_dec(b64 + off, chunk, pcm24 + pre, sizeof(pcm24) - pre, st, acc);
+        if (got & 1) {
+            s_pcm_odd = pcm24[got - 1];
+            s_has_odd = true;
+            got--;
+        } else {
+            s_has_odd = false;
+        }
+        size_t n16 = qw_rs24_16((const int16_t *)pcm24, got / 2, pcm16,
+                                sizeof(pcm16) / 2, &s_rs);
+        if (s_play && n16) {
+            size_t put = xStreamBufferSend(s_play, pcm16, n16 * 2, pdMS_TO_TICKS(100));
+            s_aud_in += put;
+            if (put < n16 * 2) s_aud_drop += (n16 * 2 - put);
+        }
+        off += chunk;
+    }
+}
+
+static void on_ws_body_chunk(void *cb_ctx, const char *buf, size_t len, bool final) {
+    (void)cb_ctx;
+    const char *start = NULL;
+    if (!s_aud_stream_on) {
+        if (final) return;
+        if (!strstr(buf, "\"response.audio.delta\"")) return;
+        const char *p = strstr(buf, "\"delta\":\"");
+        if (!p) return;
+        s_aud_stream_on = true;
+        s_b64_st = 0; s_b64_acc = 0; s_has_odd = false;
+        s_responding = true;
+        s_gate_until = esp_timer_get_time() + QW_TAIL_US;
+        start = p + 9;
+    } else {
+        start = buf;
+    }
+    const char *end_buf = buf + len;
+    if (start < end_buf) {
+        const char *q = memchr(start, '"', (size_t)(end_buf - start));
+        size_t blen = q ? (size_t)(q - start) : (size_t)(end_buf - start);
+        if (blen > 0) push_audio_b64(start, blen, &s_b64_st, &s_b64_acc);
+        if (q) { s_aud_stream_on = false; s_has_odd = false; }
+    }
+    if (final) { s_aud_stream_on = false; s_has_odd = false; }
+}
+
+// ── 事件处理(qw_task 单线程上下文) ──
 static void handle_event(esp_tls_t *tls, char *js) {
     char t[64];
     if (!json_str(js, "type", t, sizeof(t))) return;
+    if (strcmp(t, "response.audio.delta") != 0 && strcmp(t, "response.audio_transcript.delta") != 0)
+        ESP_LOGI(TAG, "rx evt: %s", t);
     if (!strcmp(t, "response.audio.delta")) {
         const char *p = strstr(js, "\"delta\":\"");
         if (!p) return;
         p += 9;
         const char *end = strchr(p, '"');
-        if (!end || end - p < 8) return;
+        size_t blen = end ? (size_t)(end - p) : (strlen(p) & ~3u);
+        if (!end) s_aud_trunc++;
+        if (blen > s_aud_maxb) s_aud_maxb = blen;
+        if (blen < 8) return;
         s_responding = true;
         s_gate_until = esp_timer_get_time() + QW_TAIL_US;
-        static uint8_t pcm24[6144];       // static:qw_task 栈放不下;单帧音频实测数百~数 KB
-        static int16_t pcm16[2048];
-        int st = 0; uint32_t acc = 0;
-        size_t got = qw_b64_dec(p, (size_t)(end - p), pcm24, sizeof(pcm24), &st, &acc);
-        // 帧内 b64 截断则尾部残组丢弃(下一帧独立 base64 串,分组边界对齐)
-        size_t n16 = qw_rs24_16((const int16_t *)pcm24, got / 2, pcm16,
-                                sizeof(pcm16) / 2, &s_rs);
-        if (s_play && n16) xStreamBufferSend(s_play, pcm16, n16 * 2, 0);
+        int st = 0; uint32_t acc = 0; s_has_odd = false;
+        push_audio_b64(p, blen, &st, &acc);
+        s_has_odd = false;
         return;
     }
     if (!strcmp(t, "input_audio_buffer.speech_started")) {
         // 门控正常时播报期上行全是零帧,不该触发;触发即回声漏或用户真插话——
         // 按官方建议:立即清播环+取消,避免自激循环。
         if (s_play) xStreamBufferReset(s_play);
+        s_play_primed = false;
         if (s_responding) ws_send_text(tls, "{\"type\":\"response.cancel\"}");
         s_responding = false;
         ESP_LOGW(TAG, "speech_started: 播放被打断(疑回声漏/插话)");
         return;
     }
-    if (!strcmp(t, "response.created")) { s_responding = true; return; }
-    if (!strcmp(t, "response.done"))    { s_responding = false; return; }
+    if (!strcmp(t, "response.created")) { s_responding = true; s_aud_in = 0; s_aud_drop = 0; s_aud_trunc = 0; s_aud_maxb = 0; s_play_primed = false; s_has_odd = false; memset(&s_rs, 0, sizeof(s_rs)); return; }
+    if (!strcmp(t, "response.done"))    {
+        s_responding = false;
+        ESP_LOGI(TAG, "tts done in=%u drop=%u trunc=%u maxb=%u",
+                 (unsigned)s_aud_in, (unsigned)s_aud_drop, (unsigned)s_aud_trunc, (unsigned)s_aud_maxb);
+        return;
+    }
     if (!strcmp(t, "conversation.item.input_audio_transcription.completed")) {
         char tx[512];
         if (json_str(js, "transcript", tx, sizeof(tx))) {
@@ -200,9 +268,28 @@ static void handle_event(esp_tls_t *tls, char *js) {
 // ── WS 接收:跨拍状态机在 qwen_rt_core.h(qw_ws_recv,host 测试覆盖),
 // 此层只做 esp-tls 读写适配。150ms 读超时(WANT_READ)视作「无数据」,
 // 帧中任何位置超时皆断点续收,不丢残片不坏帧序(判官必改项 2026-11-25) ──
+// 对标 xabc-live:仅当整条 TLS record 已进 socket 缓冲(或 mbedtls 内部有余留)才读,
+// 避免 CONFIG_MBEDTLS_DYNAMIC_BUFFER=y 在半包读超时时损坏状态(-0x7100/-0x7200)。
+static int tls_record_ready(esp_tls_t *tls) {
+    if (esp_tls_get_bytes_avail(tls) > 0) return 1;
+    int fd = -1;
+    if (esp_tls_get_conn_sockfd(tls, &fd) != ESP_OK || fd < 0) return -1;
+    uint8_t h[5];
+    int n = recv(fd, h, sizeof(h), MSG_PEEK | MSG_DONTWAIT);
+    if (n == 0) return -1;
+    if (n < 0) return 0;
+    int avail = 0;
+    if (ioctl(fd, FIONREAD, &avail) != 0) return 1;
+    if (n < (int)sizeof(h)) return avail >= (int)sizeof(h) ? 1 : 0;
+    int need = 5 + ((h[3] << 8) | h[4]);
+    return (avail >= need || need > 4500) ? 1 : 0;
+}
 static qw_ws_t s_rx;
 static int tls_reader(void *ctx, uint8_t *dst, size_t want) {
-    int r = esp_tls_conn_read((esp_tls_t *)ctx, dst, want);
+    esp_tls_t *tls = (esp_tls_t *)ctx;
+    int rr = tls_record_ready(tls);
+    if (rr <= 0) return rr;
+    int r = esp_tls_conn_read(tls, dst, want);
     if (r == ESP_TLS_ERR_SSL_WANT_READ || r == ESP_TLS_ERR_SSL_WANT_WRITE) return 0;
     return r > 0 ? r : -1;
 }
@@ -213,7 +300,8 @@ static int tls_pong_writer(void *ctx, const uint8_t *src, size_t len) {
     return ws_write_frame((esp_tls_t *)ctx, 0xA, s_pong_pl, len);
 }
 static int ws_recv_text(esp_tls_t *tls, char *buf, size_t cap, bool *would_block) {
-    return qw_ws_recv(&s_rx, tls_reader, tls_pong_writer, tls, buf, cap, would_block);
+    return qw_ws_recv_ex(&s_rx, tls_reader, tls_pong_writer, tls, buf, cap, would_block,
+                         on_ws_body_chunk, NULL);
 }
 
 // 上行一帧(从队列取 40ms PCM,base64 打包发出)
@@ -282,7 +370,8 @@ static void qw_task(void *arg) {
     char *rxbuf = NULL, *txbuf = NULL;   // 先声明后赋值:守卫 goto 不得跳过初始化
     // 守卫先于一切分配:原序先吞 20K+ 缓冲再查,守卫形同虚设反成自杀闸(2026-11-26 六连败);
     // 先查再分,不足则白手退出,碎片不被本任务加剧
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < QW_HEAP_GUARD) {
+    bool wdt_added = false;
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) < 20480) {
         failmsg = "内存不足TLS";
         ESP_LOGW(TAG, "tls guard free=%u maxblk=%u",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
@@ -306,25 +395,20 @@ static void qw_task(void *arg) {
         if (esp_tls_conn_new_sync(s_host, strlen(s_host), 443, &cfg, tls) != 1) {
             failmsg = "连不上Qwen服务器"; goto out;
         }
-        // 轮询节拍:收超时 150ms
         int fd = -1;
         if (esp_tls_get_conn_sockfd(tls, &fd) == ESP_OK && fd >= 0) {
-            struct timeval tv = { .tv_sec = 0, .tv_usec = 150000 };
+            struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            // 2026-11-26 死局实证:写无超时,服务器音频洪流灌满 lwip→heap 塌 21K→5K→
-            // 写阻塞永堵→喂狗中断 reboot。写超时 1s:堵则败而收会话,不死锁。
             struct timeval wtv = { .tv_sec = 3, .tv_usec = 0 };
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wtv, sizeof(wtv));
-            // 2026-11-26 上行发送失败案:Nagle+服务器延迟ACK 互钳锁吞吐(见 ws_write_frame 注),断之
             int nd = 1;
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
         }
         ESP_LOGI(TAG, "tls ok free=%u maxblk=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-        // 握手缓释后只分小对象(各 4K,塞洞即足);流环大对象已于握手前钉入 arena
-        rxbuf = malloc(QW_RXBUF_CAP);
-        txbuf = malloc(QW_TXBUF_CAP);
-        if (!rxbuf || !txbuf) { failmsg = "内存不足"; goto out; }
+        // rxbuf 复用 s_arena 尾段,txbuf 复用 s_framebuf+8:握手后零 malloc,不切碎 maxblk
+        rxbuf = (char *)(s_arena + QW_PLAY_CAP + QW_UPQ_CAP);
+        txbuf = (char *)(s_framebuf + 8);
         // WS 握手
         uint8_t key_raw[16];
         for (int i = 0; i < 16; i++) key_raw[i] = (uint8_t)(esp_timer_get_time() >> (i & 7));
@@ -360,7 +444,7 @@ static void qw_task(void *arg) {
             "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
             "\"input_audio_format\":\"pcm\",\"output_audio_format\":\"pcm\","
             "\"instructions\":\"%s\","
-            "\"turn_detection\":{\"type\":\"server_vad\",\"threshold\":0.5,\"silence_duration_ms\":500}}}",
+            "\"turn_detection\":{\"type\":\"server_vad\",\"threshold\":0.5,\"silence_duration_ms\":800}}}",
             QW_VOICE, esc);
         if (sl >= QW_TXBUF_CAP) { failmsg = "配置帧溢出"; goto out; }
         if (ws_send_text(tls, txbuf) != 0) { failmsg = "配置发送失败"; goto out; }
@@ -371,12 +455,25 @@ static void qw_task(void *arg) {
     }
 
     esp_task_wdt_add(NULL);               // 2026-11-26 判官提示:qwen 任务亦注册,卷入锁死即收尸
+    wdt_added = true;
+    size_t tx_bytes = 0;
+    int64_t last_tx_log = esp_timer_get_time();
     while (!s_stop) {
         esp_task_wdt_reset();
         // 上行尽量清空(每拍最多 4 帧,防饿死下行)
         for (int i = 0; i < 4 && !s_stop; i++) {
             if (!s_up || xStreamBufferBytesAvailable(s_up) == 0) break;
+            size_t avail = xStreamBufferBytesAvailable(s_up);
             if (qw_send_uplink(tls, txbuf) != 0) { failmsg = "上行发送失败"; goto out; }
+            tx_bytes += avail < QW_UP_CHUNK ? avail : QW_UP_CHUNK;
+        }
+        int64_t now_us = esp_timer_get_time();
+        if (now_us - last_tx_log >= 2000000) {
+            ESP_LOGI(TAG, "tx_pcm=%uB/s free=%u",
+                     (unsigned)(tx_bytes * 1000000ULL / (uint64_t)(now_us - last_tx_log)),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+            tx_bytes = 0;
+            last_tx_log = now_us;
         }
         static int64_t last_hb;
         if (esp_timer_get_time() - last_hb > 5000000) {
@@ -390,14 +487,15 @@ static void qw_task(void *arg) {
         int rl = ws_recv_text(tls, rxbuf, QW_RXBUF_CAP, &wb);
         if (rl < 0) { failmsg = s_stop ? NULL : "连接断开"; break; }
         if (rl > 0) handle_event(tls, rxbuf);
-        // wb=true 即 150ms 无数据,循环自然进入下一拍再发上行
+        if (wb) vTaskDelay(pdMS_TO_TICKS(20));
     }
 
 out:
-    esp_task_wdt_delete(NULL);
+    if (wdt_added) esp_task_wdt_delete(NULL);
+    bool was_active = (s_state == QW_ACTIVE);
     s_state = QW_CLOSING;
     if (tls) {
-        ws_write_frame(tls, 0x8, NULL, 0);
+        if (was_active) ws_write_frame(tls, 0x8, NULL, 0);
         esp_tls_conn_destroy(tls);
     }
     vTaskDelay(pdMS_TO_TICKS(60));        // 等 audio_task 摘钩子
@@ -406,7 +504,6 @@ out:
     if (s_play) { vStreamBufferDelete(s_play); s_play = NULL; }
     if (s_up)   { vStreamBufferDelete(s_up); s_up = NULL; }
     free(s_arena); s_arena = NULL;
-    free(rxbuf); free(txbuf);
     s_responding = false; s_playing = false;
     s_state = QW_IDLE;
     if (failmsg) {
@@ -435,6 +532,7 @@ void qw_open(void) {
     snprintf(s_host, sizeof(s_host), "cn-beijing.maas.qianwenaiapi.com");   // 千问云无空间ID,域名固定
     s_stop = false;
     memset(&s_rx, 0, sizeof(s_rx));          // 新 TCP 流帧边界重起,残态勿入新会话
+    s_aud_stream_on = false; s_play_primed = false;
     s_state = QW_CONNECTING;
     // LAN 泵流暗桩:NVS 有 pump=<IP> 即改向局域网裸 TCP 泵流测吞吐,不连云
     char pump[32] = "";
@@ -475,5 +573,11 @@ bool qw_audio_tick(const int16_t *mic, size_t bytes, uint32_t cur_sr) {
 
 size_t qw_play_drain(uint8_t *dst, size_t cap) {
     if (!s_play) return 0;
+    size_t avail = xStreamBufferBytesAvailable(s_play);
+    if (!s_play_primed) {
+        if (s_responding && avail < 1920) return 0;   // 预填 60ms 再开播,避免首帧即欠载卡顿
+        if (avail > 0) s_play_primed = true;
+    }
+    if (avail == 0) { s_play_primed = false; return 0; }
     return xStreamBufferReceive(s_play, dst, cap, 0);
 }
