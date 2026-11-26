@@ -95,12 +95,17 @@ void qw_hold(bool on) {
     if (on && !s_user_hold && s_state == QW_ACTIVE) {
         if (s_play) xStreamBufferReset(s_play);
         s_play_primed = false;
-        s_audio_gen++;                  // 在途残音(服务端已发出的 delta)照此代弃,不清则僵尸音续播(2026-11-26 实测)
-        s_suppress = true;              // 整帧直解路径同步弃,response.done 落地解封
-        s_responding = false;           // 当前回复已废,门控/播放态同步归位
-        s_cancel_req = true;
+        // PC PoC 实测(2026-11-26):空闲态 cancel 服务端报 invalid_request_error——
+        // 只在应答在途(s_responding/播环有货)时才置 cancel_req,余按仅起录不 cancel。
+        bool active = s_responding || (s_play && xStreamBufferBytesAvailable(s_play) > 0);
+        if (active) {
+            s_audio_gen++;              // 在途残音(服务端已发出的 delta)照此代弃,不清则僵尸音续播
+            s_suppress = true;          // 整帧直解路径同步弃,response.done 落地解封
+            s_responding = false;       // 当前回复已废,门控/播放态同步归位
+            s_cancel_req = true;
+            ESP_LOGI(TAG, "按住打断按下:清播+cancel+放开上行 gen=%u", (unsigned)s_audio_gen);
+        }
         s_user_hold = true;
-        ESP_LOGI(TAG, "按住打断按下:清播+cancel+放开上行 gen=%u", (unsigned)s_audio_gen);
     } else if (!on) {
         if (s_user_hold && s_state == QW_ACTIVE) s_turn_req = true;   // 松开=提交本轮(commit+create 由 qw_task 发)
         s_user_hold = false;
@@ -284,7 +289,8 @@ static void handle_event(esp_tls_t *tls, char *js) {
     }
     if (!strcmp(t, "response.audio_transcript.done")) {
         char tx[512];
-        if (json_str(js, "transcript", tx, sizeof(tx))) {
+        // PC PoC 实测(2026-11-26):cancel 的回复此事件带空串——空串勿刷气泡勿入史
+        if (json_str(js, "transcript", tx, sizeof(tx)) && tx[0]) {
             demo_stream_ds_notify(2, tx);
             ds_hist_append(1, tx);
         }
