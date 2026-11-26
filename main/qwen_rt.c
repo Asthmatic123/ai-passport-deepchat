@@ -162,13 +162,23 @@ static int ws_write_frame(esp_tls_t *tls, uint8_t opcode, const uint8_t *pl, siz
     for (size_t i = 0; i < len; i++) s_framebuf[hl + 4 + i] = pl[i] ^ mk[i & 3];
     size_t total = hl + 4 + len;
     size_t off = 0;
+    int stall = 0;                              // WANT_WRITE 连续停顿计数
     while (off < total) {
         int r = esp_tls_conn_write(tls, s_framebuf + off, total - off);
-        if (r <= 0) {
-            ESP_LOGW("qwen", "wrf r=%d errno=%d off=%u tot=%u", r, errno, (unsigned)off, (unsigned)total);
-            return -1;
+        if (r > 0) { off += (size_t)r; stall = 0; continue; }
+        // 2026-11-27 上行发送失败根修:r=-26752(SSL_WANT_WRITE)+errno=11 是拥塞暂态——
+        // 服务端 flood 残音占管时本端发送缓冲满。原一遇即会话自杀,3 轮交互内必死;
+        // 今退让重试:每 40ms 一拍,上限 ~160 拍(6.4s 含单次写内 3s 超时)。
+        // WS 帧不可半截丢弃——协议会乱,故帧级只有「写完整」与「真死」两态,无弃帧路。
+        if (r == MBEDTLS_ERR_SSL_WANT_WRITE || r == MBEDTLS_ERR_SSL_WANT_READ) {
+            if (++stall < 160) {
+                esp_task_wdt_reset();           // 停顿期喂狗,勿让 6s 级拥塞被收尸
+                vTaskDelay(pdMS_TO_TICKS(40));
+                continue;
+            }
         }
-        off += (size_t)r;
+        ESP_LOGW("qwen", "wrf r=%d errno=%d off=%u tot=%u stall=%d", r, errno, (unsigned)off, (unsigned)total, stall);
+        return -1;
     }
     return 0;
 }

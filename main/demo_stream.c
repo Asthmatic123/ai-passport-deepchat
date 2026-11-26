@@ -71,9 +71,15 @@ static volatile bool s_asr_got;              // 本轮 ASR 已出字(出字即�
 static int64_t s_rec_t0;                     // 录音起点(算 02s)
 int demo_stream_ui_state(void) {
     // qwen 会话优先(qw_ui_state:1听 2连/等 3播 → 卡态 1红/2青/5白)
+    // 2026-11-27 按住显示不明根修:按住=录音态最优先——s_msg 残留末句原压过「录音中」,
+    // 打断插话时屏上只看到对话末句不见红字。松手即回播报/末句逻辑;s_rec_t0 每按重起。
     int qs = qw_ui_state();
     if (qs) {
-        if (!s_rec_t0) s_rec_t0 = esp_timer_get_time();
+        if (qw_holding()) {
+            if (!s_rec_t0) s_rec_t0 = esp_timer_get_time();
+            return 1;                        // 录音中(红),计时从本按起
+        }
+        s_rec_t0 = 0;
         return qs == 3 ? 5 : (qs == 2 ? 2 : (s_msg[0] ? (s_msg_from ? 5 : 3) : 1));
     }
     ds_state_t st = ds_state();
