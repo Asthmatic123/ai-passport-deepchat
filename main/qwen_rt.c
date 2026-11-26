@@ -600,7 +600,7 @@ static void qw_task(void *arg) {
     // 2026-11-27 收发分家:ACTIVE 落定后起 TX 任务,TLS 写路全归它。
     // 本任务自此只管 RX/事件,写拥塞不再冻结应答流。
     s_tx_tls = tls;
-    if (xTaskCreate(qw_tx_task, "qwen_tx", 4096, NULL, 6, NULL) != pdPASS) {
+    if (xTaskCreate(qw_tx_task, "qwen_tx", 7168, NULL, 6, NULL) != pdPASS) {   // 2026-11-27 栈爆实证:mbedtls 加密路径+2560B帧组帧,4096 必溢(stack protection panic);单任务时代写路吃的是 qw_task 的 8192,对齐给足
         failmsg = "内存不足建TX任务"; s_tx_tls = NULL; goto out;
     }
     tx_spawned = true;
