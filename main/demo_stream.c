@@ -881,19 +881,24 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
         if (ev == BSP_BTN_CLICK) { s_volume = (s_volume >= 100) ? 100 : s_volume + 10; bsp_audio_set_volume((uint8_t)s_volume); }
         break;
     case UI_FOC_CARD:                       // ③台词卡/Mic:qwen 会话优先 toggle;无 qwen 配置走 DS 按住说话
-        // 爵爷 2026-11-25 终案:Qwen realtime 为 toggle 式(按下开/再按关),与 DS 链路互斥;
-        // qkey 未配时退回 DS 按住说话原路,qwen 会话期间 DS 不起录(互斥防堆爆)。
+        // 2026-11-27 点按按住串根修(爵爷三报):手势彻底分家,不再有「按得时长不同结果相反」——
+        //   点按=只在没会话时开会话;会话中点按什么也不干(顺带打断播报是副作用,见 qw_hold 弃发逻辑)。
+        //   双击=关会话(唯一关法)。按住(≥300ms)=录音,松开提交;不足 300ms 的残音弃发不成轮。
+        // 旧病:点按既开又关——按住过连接期被吞、随即 CLICK 又把关了;双击更在 180ms 内连关两次,
+        // 「连接中/已关」快闪即此。iot_button 语义:单击事件本身就延迟 180ms 等双击窗,天然合用。
         if (qw_ready() || qw_busy()) {
             if (ev == BSP_BTN_CLICK) {
-                if (qw_busy()) qw_close();
-                else if (ds_state() == DS_IDLE) qw_open();   // DS 在轮次中则不理(互斥)
-                else demo_stream_ds_notify(0, "DeepSeek轮次中,稍等");
+                if (!qw_busy()) {
+                    if (ds_state() == DS_IDLE) qw_open();   // DS 在轮次中则不理(互斥)
+                    else demo_stream_ds_notify(0, "DeepSeek轮次中,稍等");
+                }
+                // 会话中(含连接中)点按=无效手势,什么不做——勿再 toggle 关闭
             }
-            // 按住打断(爵爷 2026-11-26 定,同 DS 交互):会话中按住=清播+cancel+录入,
-            // 松开回门控。iot_button 语义:超过 500ms 的按住不发 CLICK,
-            // 故按住说话不会误关会话;点按 PRESS 的顺带打断无害(click 随即关会话)。
-            else if (qw_busy() && ev == BSP_BTN_PRESS)   qw_hold(true);
-            else if (qw_busy() && ev == BSP_BTN_RELEASE) qw_hold(false);
+            else if (ev == BSP_BTN_DOUBLE) {
+                if (qw_busy()) qw_close();   // 双击关会话(唯一关法)
+            }
+            else if (qw_busy() && ev == BSP_BTN_PRESS)   { qw_hold(true);  s_icon_pressed = true; }
+            else if (qw_busy() && ev == BSP_BTN_RELEASE) { qw_hold(false); s_icon_pressed = false; }
             break;
         }
         if (ev == BSP_BTN_PRESS) {

@@ -1,7 +1,8 @@
 // main/qwen_rt.c —— Qwen realtime 实时语音通路(爵爷 2026-11-25 批,大肥鱼-掌门终案)。
 //
-// 交互终案(2026-11-26 爵爷准):PTT 回合模式——turn_detection=null,轮次边界全由按键定。
-// 会话 toggle 开/关照旧;会话中按住 OK=录音(上行仅此期放行),松开=commit+response.create 成轮;
+// 交互终案(2026-11-27 手势分家):PTT 回合模式——turn_detection=null,轮次边界全由按键定。
+// 点按=开会话(仅未开时),双击=关会话(唯一关法);会话中按住 OK≥300ms=录音,松开=commit+response.create 成轮;
+// 不足 300ms 的按住=残音弃发(input_audio_buffer.clear)不成轮——播报中轻点即「止播」。
 // 播报中按住=先 response.cancel+清播环+弃在途残音(gen/suppress),再录新轮。
 // 免提 vad 整路废除:无气口切轮、无环境音污染、无回声自激——打断确定性全在按键。
 // 与 DeepSeek 链路互斥:开 qwen 会话须 ds 在 IDLE(demo_stream 调度保证)。
@@ -52,6 +53,7 @@ static volatile bool s_responding;
 static volatile bool s_user_hold;       // 按住 OK 中:UI 线程写,audio/qw_task 读
 static volatile bool s_cancel_req;      // 按住沿置位,qw_task 消费后发 response.cancel(单写者原则)
 static volatile bool s_turn_req;        // 松开沿置位,qw_task 消费后发 commit+response.create 成轮(PTT 核心)
+static volatile bool s_clear_req;       // 短按松开置位,qw_task 消费后发 input_audio_buffer.clear 弃残音(2026-11-27)
 static volatile uint32_t s_audio_gen;   // 打断代数:qw_hold/speech_started 自增,流在途残音照此弃(2026-11-26 僵尸音根修)
 static volatile bool s_suppress;        // 打断后弃音中:整帧直解路径照此吞(流式路径用 s_stream_gen 自查);response.done 落地解封
 static StreamBufferHandle_t s_play;
@@ -90,14 +92,20 @@ bool qw_playing(void) { return s_playing; }
 
 // 按住打断(爵爷 2026-11-26 定,同 DS 交互):UI 线程调用。
 // 按下沿:清播环(残响立止)+置 cancel 待 qw_task 发 response.cancel+放行上行录入;
-// 松开:关录入回门控常态。按住期间反复调用幂等(清空环无副作用,cancel 只发一次)。
+// 松开:按住≥300ms=提交本轮;不足 300ms=按下的残响/噪声直接弃发(input_audio_buffer.clear),
+//   不 commit——否则点按一下吃 100ms 喇叭回声成轮,屏上冒莫须有转写(爵爷 2026-11-27 三报)。
+//   副作用即正用:播报中轻点=止播不录音。按住期间反复调用幂等(清空环无副作用,cancel 只发一次)。
+// 2026-11-27 首按失效根修:CONNECTING 期亦吞按下——爵爷按住过连接期,
+// 按住判定不可依赖会话已 ACTIVE,否则跨过连接的按住被整段吞掉。
+static int64_t s_hold_since;            // 按住起点(us),松开算时长判提交/弃发
 void qw_hold(bool on) {
-    if (on && !s_user_hold && s_state == QW_ACTIVE) {
+    if (on && !s_user_hold && (s_state == QW_ACTIVE || s_state == QW_CONNECTING) && !s_stop) {
         if (s_play) xStreamBufferReset(s_play);
         s_play_primed = false;
         // PC PoC 实测(2026-11-26):空闲态 cancel 服务端报 invalid_request_error——
         // 只在应答在途(s_responding/播环有货)时才置 cancel_req,余按仅起录不 cancel。
-        bool active = s_responding || (s_play && xStreamBufferBytesAvailable(s_play) > 0);
+        bool active = s_state == QW_ACTIVE &&
+                      (s_responding || (s_play && xStreamBufferBytesAvailable(s_play) > 0));
         if (active) {
             s_audio_gen++;              // 在途残音(服务端已发出的 delta)照此代弃,不清则僵尸音续播
             s_suppress = true;          // 整帧直解路径同步弃,response.done 落地解封
@@ -106,8 +114,20 @@ void qw_hold(bool on) {
             ESP_LOGI(TAG, "按住打断按下:清播+cancel+放开上行 gen=%u", (unsigned)s_audio_gen);
         }
         s_user_hold = true;
+        s_hold_since = esp_timer_get_time();
     } else if (!on) {
-        if (s_user_hold && s_state == QW_ACTIVE) s_turn_req = true;   // 松开=提交本轮(commit+create 由 qw_task 发)
+        if (s_user_hold && s_state == QW_ACTIVE && !s_stop) {
+            // 松开分流(2026-11-27 点按按住串根修):时长定生死。
+            // ≥300ms=真心说话,commit 成轮;<300ms=点按/双击的残响噪声,clear 弃发不 commit。
+            int64_t held_ms = (esp_timer_get_time() - s_hold_since) / 1000;
+            if (held_ms >= 300) {
+                s_turn_req = true;      // 松开=提交本轮(commit+create 由 qw_task 发)
+                ESP_LOGI(TAG, "松开提交:按住 %lldms", (long long)held_ms);
+            } else {
+                s_clear_req = true;     // 短残音弃发,勿让喇叭回声成一轮
+                ESP_LOGI(TAG, "松开弃发:按住仅 %lldms(点按,不成轮)", (long long)held_ms);
+            }
+        }
         s_user_hold = false;
     }
 }
@@ -506,6 +526,14 @@ static void qw_task(void *arg) {
             if (ws_send_text(tls, "{\"type\":\"response.cancel\"}") != 0) { failmsg = "cancel发送失败"; goto out; }
             ESP_LOGI(TAG, "按住打断:cancel 已发");
         }
+        // 短按弃发(2026-11-27):先弃本地尾帧再发 clear——服务端把已到残音一并清空,
+        // 之后重录的帧不受污染。clear 在 manual 模式合法(PoC 未测,服务端文档列其为客户端事件)。
+        if (s_clear_req) {
+            s_clear_req = false;
+            if (s_up) xStreamBufferReset(s_up);
+            if (ws_send_text(tls, "{\"type\":\"input_audio_buffer.clear\"}") != 0) { failmsg = "clear发送失败"; goto out; }
+            ESP_LOGI(TAG, "短按弃发:clear 已发");
+        }
         // PTT 松开提交:先排空上行尾帧再 commit,否则句尾一截落在 buffer 外
         if (s_turn_req && s_up && xStreamBufferBytesAvailable(s_up) == 0) {
             s_turn_req = false;
@@ -558,7 +586,7 @@ out:
     if (s_up)   { vStreamBufferDelete(s_up); s_up = NULL; }
     free(s_arena); s_arena = NULL;
     s_responding = false; s_playing = false;
-    s_user_hold = false; s_cancel_req = false; s_turn_req = false;
+    s_user_hold = false; s_cancel_req = false; s_turn_req = false; s_clear_req = false;
     s_state = QW_IDLE;
     if (failmsg) {
         ESP_LOGW(TAG, "session fail: %s free=%u maxblk=%u", failmsg,
