@@ -1,7 +1,9 @@
 // main/qwen_rt.c —— Qwen realtime 实时语音通路(爵爷 2026-11-25 批,大肥鱼-掌门终案)。
 //
-// 交互终案:按键 toggle 开/关会话;server_vad 自动分轮;播报期上行静音门控(喇叭响时上行发零帧,
-// 防回声污染转写→防自激);本期无语音插话,要打断靠 speech_started 自动清播(门控正常时不会发生)。
+// 交互终案:按键 toggle 开/关会话;server_vad 自动分轮;播报期上行免发(喇叭响时上行不入队,
+// 防回声污染转写→防自激);2026-11-26 爵爷定「按住打断」(同 DS 交互,授权试行):
+// 会话中按住 OK=清播+response.cancel+上行放行录入(回声残响并入录入流,按键确定性打断不靠 VAD 猜),
+// 松开恢复门控;静默期vad免提说话照旧。
 // 与 DeepSeek 链路互斥:开 qwen 会话须 ds 在 IDLE(demo_stream 调度保证)。
 //
 // 协议(千问云官方 2026-11-25,爵爷亲贴):wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime?model=<m>,
@@ -49,6 +51,8 @@ static char s_host[96];
 static char s_auth[160];
 static volatile bool s_responding;
 static int64_t s_gate_until;            // 门控截止(us):最近音频增量 + 尾护
+static volatile bool s_user_hold;       // 按住 OK 中:UI 线程写,audio/qw_task 读
+static volatile bool s_cancel_req;      // 按住沿置位,qw_task 消费后发 response.cancel(单写者原则)
 static StreamBufferHandle_t s_play;
 static StreamBufferHandle_t s_up;
 static volatile bool s_playing;
@@ -82,6 +86,20 @@ bool qw_ready(void) {
 qw_state_t qw_state(void) { return s_state; }
 bool qw_busy(void) { return s_state != QW_IDLE; }
 bool qw_playing(void) { return s_playing; }
+
+// 按住打断(爵爷 2026-11-26 定,同 DS 交互):UI 线程调用。
+// 按下沿:清播环(残响立止)+置 cancel 待 qw_task 发 response.cancel+放行上行录入;
+// 松开:关录入回门控常态。按住期间反复调用幂等(清空环无副作用,cancel 只发一次)。
+void qw_hold(bool on) {
+    if (on && !s_user_hold && s_state == QW_ACTIVE) {
+        if (s_play) xStreamBufferReset(s_play);
+        s_play_primed = false;
+        s_cancel_req = true;
+        s_user_hold = true;
+    } else if (!on) {
+        s_user_hold = false;
+    }
+}
 
 int qw_ui_state(void) {
     switch (s_state) {
@@ -460,6 +478,12 @@ static void qw_task(void *arg) {
     int64_t last_tx_log = esp_timer_get_time();
     while (!s_stop) {
         esp_task_wdt_reset();
+        // 按住打断的 response.cancel 由此发(单写者原则:UI 线程不碰 TLS 写路)
+        if (s_cancel_req) {
+            s_cancel_req = false;
+            if (ws_send_text(tls, "{\"type\":\"response.cancel\"}") != 0) { failmsg = "cancel发送失败"; goto out; }
+            ESP_LOGI(TAG, "按住打断:cancel 已发");
+        }
         // 上行尽量清空(每拍最多 4 帧,防饿死下行)
         for (int i = 0; i < 4 && !s_stop; i++) {
             if (!s_up || xStreamBufferBytesAvailable(s_up) == 0) break;
@@ -505,6 +529,7 @@ out:
     if (s_up)   { vStreamBufferDelete(s_up); s_up = NULL; }
     free(s_arena); s_arena = NULL;
     s_responding = false; s_playing = false;
+    s_user_hold = false; s_cancel_req = false;
     s_state = QW_IDLE;
     if (failmsg) {
         ESP_LOGW(TAG, "session fail: %s free=%u maxblk=%u", failmsg,
@@ -559,7 +584,8 @@ bool qw_audio_tick(const int16_t *mic, size_t bytes, uint32_t cur_sr) {
     // 零帧占满上行带宽(播报+尾护占 90% 时间)却对 vad 毫无用处,纯属烧吞吐,
     // 服务器音频洪流期正是它挤死写路。免发:吞吐立省一半,回声污染亦根除。
     // 代价:插话本就听不见(零帧亦然),无损失;vad 计时连续性服务端自理。
-    if (cur_sr != 16000 || s_responding || esp_timer_get_time() < s_gate_until) {
+    // 按住 OK 录入期门控旁路:打断确定性由按键保证,喇叭已清,残响转瞬即逝。
+    if (cur_sr != 16000 || (!s_user_hold && (s_responding || esp_timer_get_time() < s_gate_until))) {
         s_playing = s_responding || (s_play && xStreamBufferBytesAvailable(s_play) > 0);
         return true;                       // 帧照收(保 RX 队列不溢),只是不入上行队
     }

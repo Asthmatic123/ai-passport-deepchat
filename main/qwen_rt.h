@@ -18,6 +18,7 @@ qw_state_t qw_state(void);
 void     qw_open(void);           // toggle 开:起 qw_task 建连(非阻塞返回)
 void     qw_close(void);          // toggle 关/退出页:请求拆除
 bool     qw_busy(void);           // 非 IDLE 即真(demo_stream 据此互斥 DS)
+void     qw_hold(bool on);        // 按住打断:会话中按住 OK=true 清播+cancel+录入,松开 false 回门控(2026-11-26 爵爷定)
 int      qw_ui_state(void);       // UI 粗态:0闲 1听(red) 2连/等(think) 3播(play)
 
 // audio_task 钩子(每 20ms 节拍调一次,勿阻塞):

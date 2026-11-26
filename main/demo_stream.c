@@ -74,7 +74,7 @@ int demo_stream_ui_state(void) {
     int qs = qw_ui_state();
     if (qs) {
         if (!s_rec_t0) s_rec_t0 = esp_timer_get_time();
-        return qs == 3 ? 5 : (qs == 2 ? 2 : 1);
+        return qs == 3 ? 5 : (qs == 2 ? 2 : (s_msg[0] ? (s_msg_from ? 5 : 3) : 1));
     }
     ds_state_t st = ds_state();
     if (st == DS_REC) { if (!s_rec_t0) s_rec_t0 = esp_timer_get_time(); return 1; }
@@ -692,7 +692,7 @@ static void audio_task(void *arg) {
             s_mouth_fi = 0;                                        // 非播报:闭嘴
             s_play_bytes = 0; s_card_due_us = 0;                   // 非播报:卡回首页,节奏清零
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        vTaskDelay(pdMS_TO_TICKS(qw_on ? 1 : 20));
     }
     esp_task_wdt_delete(NULL);
     free(mic);
@@ -873,6 +873,11 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
                 else if (ds_state() == DS_IDLE) qw_open();   // DS 在轮次中则不理(互斥)
                 else demo_stream_ds_notify(0, "DeepSeek轮次中,稍等");
             }
+            // 按住打断(爵爷 2026-11-26 定,同 DS 交互):会话中按住=清播+cancel+录入,
+            // 松开回门控。iot_button 语义:超过 500ms 的按住不发 CLICK,
+            // 故按住说话不会误关会话;点按 PRESS 的顺带打断无害(click 随即关会话)。
+            else if (qw_busy() && ev == BSP_BTN_PRESS)   qw_hold(true);
+            else if (qw_busy() && ev == BSP_BTN_RELEASE) qw_hold(false);
             break;
         }
         if (ev == BSP_BTN_PRESS) {
