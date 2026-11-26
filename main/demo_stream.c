@@ -485,13 +485,26 @@ static void stream_task(void *arg) {
             st_prev = DS_IDLE; st_since = now;
         }
         if (now - last_ui > 300000) { last_ui = now; ui_refresh_status(); }
+        // WiFi 断链重试守卫(2026-11-27 断网案):on_wifi_disc 单次 esp_wifi_connect 返回码被忽略,
+        // AP 一时不可达即永久沉默断网——板活键通但云端全死,用户所见「按 OK 无效果」。
+        // 守卫:脱网每 5s 重试一次,指数退让封顶 60s,日志留痕。
+        static int64_t next_wifi_retry;
+        static int backoff_s = 5;
+        if (!s_wifi_ok && now >= next_wifi_retry) {
+            esp_err_t we = esp_wifi_connect();
+            ESP_LOGW("stream", "wifi retry r=%s backoff=%ds", esp_err_to_name(we), backoff_s);
+            backoff_s = backoff_s < 60 ? backoff_s * 2 : 60;
+            next_wifi_retry = now + (int64_t)backoff_s * 1000000;
+        }
+        if (s_wifi_ok) backoff_s = 5;
         static int64_t last_hb;
         if (now - last_hb > 5000000) {               // 心跳:锁可用性/状态(诊「键无反应」)
             last_hb = now;
             bool got = bsp_lvgl_lock(0);
             if (got) bsp_lvgl_unlock();
-            ESP_LOGI("stream", "hb lvgl_lock=%d hold=%d page=%d ds=%d heap=%u",
+            ESP_LOGI("stream", "hb lvgl_lock=%d hold=%d page=%d ds=%d wifi=%d heap=%u",
                      (int)got, (int)s_page_on, demo_playback_mode(), (int)ds_state(),
+                     (int)s_wifi_ok,
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
         }
         esp_task_wdt_reset();
