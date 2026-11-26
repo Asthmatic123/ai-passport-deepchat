@@ -51,9 +51,10 @@ static char s_host[96];
 static char s_auth[160];
 static volatile bool s_responding;
 static volatile bool s_user_hold;       // 按住 OK 中:UI 线程写,audio/qw_task 读
-static volatile bool s_cancel_req;      // 按住沿置位,qw_task 消费后发 response.cancel(单写者原则)
-static volatile bool s_turn_req;        // 松开沿置位,qw_task 消费后发 commit+response.create 成轮(PTT 核心)
-static volatile bool s_clear_req;       // 短按松开置位,qw_task 消费后发 input_audio_buffer.clear 弃残音(2026-11-27)
+static volatile int s_pend;               // bit0=cancel bit1=clear bit2=turn(commit+create):UI/RX 置位,TX 消费
+#define QW_PEND_CANCEL 1
+#define QW_PEND_CLEAR  2
+#define QW_PEND_TURN   4
 static volatile uint32_t s_audio_gen;   // 打断代数:qw_hold/speech_started 自增,流在途残音照此弃(2026-11-26 僵尸音根修)
 static volatile bool s_suppress;        // 打断后弃音中:整帧直解路径照此吞(流式路径用 s_stream_gen 自查);response.done 落地解封
 static StreamBufferHandle_t s_play;
@@ -110,7 +111,7 @@ void qw_hold(bool on) {
             s_audio_gen++;              // 在途残音(服务端已发出的 delta)照此代弃,不清则僵尸音续播
             s_suppress = true;          // 整帧直解路径同步弃,response.done 落地解封
             s_responding = false;       // 当前回复已废,门控/播放态同步归位
-            s_cancel_req = true;
+            s_pend |= QW_PEND_CANCEL;
             ESP_LOGI(TAG, "按住打断按下:清播+cancel+放开上行 gen=%u", (unsigned)s_audio_gen);
         }
         s_user_hold = true;
@@ -121,10 +122,10 @@ void qw_hold(bool on) {
             // ≥300ms=真心说话,commit 成轮;<300ms=点按/双击的残响噪声,clear 弃发不 commit。
             int64_t held_ms = (esp_timer_get_time() - s_hold_since) / 1000;
             if (held_ms >= 300) {
-                s_turn_req = true;      // 松开=提交本轮(commit+create 由 qw_task 发)
+                s_pend |= QW_PEND_TURN;     // 松开=提交本轮(commit+create 由 TX 任务发)
                 ESP_LOGI(TAG, "松开提交:按住 %lldms", (long long)held_ms);
             } else {
-                s_clear_req = true;     // 短残音弃发,勿让喇叭回声成一轮
+                s_pend |= QW_PEND_CLEAR;    // 短残音弃发,勿让喇叭回声成一轮
                 ESP_LOGI(TAG, "松开弃发:按住仅 %lldms(点按,不成轮)", (long long)held_ms);
             }
         }
@@ -364,10 +365,17 @@ static int tls_reader(void *ctx, uint8_t *dst, size_t want) {
     return r > 0 ? r : -1;
 }
 static uint8_t s_pong_pl[125];            // ping 体原文(未 mask),writer 组 pong 帧用
+static volatile uint8_t s_pong_len;       // >0=TX 任务须补发 pong(RX 线程不写 TLS,见下)
+// 2026-11-27 收发分家(上行冻死案根修):TLS 写路全部归 TX 任务。
+// 单任务时写一帧可拥塞卡顿 3~6 秒,期间 rx/转写/应答全断、续帧再被卡,连环死——
+// 串口实证 cancel 后 qw_task 彻底静默。mbedtls 读写两路并发是 esp_websocket_client
+// 官方在案模式(写路互斥于同一任务内,读路独线程),安全。
 static int tls_pong_writer(void *ctx, const uint8_t *src, size_t len) {
+    (void)ctx;
     if (len > sizeof(s_pong_pl)) len = sizeof(s_pong_pl);
     memcpy(s_pong_pl, src, len);
-    return ws_write_frame((esp_tls_t *)ctx, 0xA, s_pong_pl, len);
+    s_pong_len = (uint8_t)len;            // TX 任务捡走补发;ping 罕见,覆盖无害
+    return 0;
 }
 static int ws_recv_text(esp_tls_t *tls, char *buf, size_t cap, bool *would_block) {
     return qw_ws_recv_ex(&s_rx, tls_reader, tls_pong_writer, tls, buf, cap, would_block,
@@ -433,11 +441,76 @@ static void pump_task(void *arg) {
     vTaskDelete(NULL);
 }
 
+// ── TX 任务(2026-11-27 收发分家):TLS 写路独占者。
+// 优先级:控制帧(cancel/clear/commit+create)> pong > 上行音频。
+// 拥塞卡顿只卡本任务,RX/转写/应答流照转——服务端窗口开则自流。
+static volatile esp_tls_t *s_tx_tls;      // TX 任务唯一入口:置位即开工,清零即收口
+static volatile const char *s_tx_fail;    // TX 写死时回填,RX 侧认领为会话死因
+static void qw_tx_task(void *arg) {
+    (void)arg;
+    esp_tls_t *tls = (esp_tls_t *)s_tx_tls;
+    char *txbuf = (char *)(s_framebuf + 8);   // 与原 qw_task 同一规避区,今归 TX 独占
+    esp_task_wdt_add(NULL);
+    size_t tx_bytes = 0;
+    int64_t last_log = esp_timer_get_time();
+    while (!s_stop && !s_tx_fail) {
+        esp_task_wdt_reset();
+        bool worked = false;
+        // ①控制帧最高优先:cancel/clear 立即;turn 须上行尾帧先排空(音频在 TX 队里)
+        if (s_pend & QW_PEND_CANCEL) {
+            s_pend &= ~QW_PEND_CANCEL;
+            if (ws_send_text(tls, "{\"type\":\"response.cancel\"}") != 0) { s_tx_fail = "cancel发送失败"; break; }
+            ESP_LOGI(TAG, "按住打断:cancel 已发");
+            worked = true;
+        }
+        if ((s_pend & QW_PEND_CLEAR) && !(s_pend & QW_PEND_CANCEL)) {
+            s_pend &= ~QW_PEND_CLEAR;
+            if (s_up) xStreamBufferReset(s_up);
+            if (ws_send_text(tls, "{\"type\":\"input_audio_buffer.clear\"}") != 0) { s_tx_fail = "clear发送失败"; break; }
+            ESP_LOGI(TAG, "短按弃发:clear 已发");
+            worked = true;
+        }
+        if ((s_pend & QW_PEND_TURN) && s_up && xStreamBufferBytesAvailable(s_up) == 0) {
+            s_pend &= ~QW_PEND_TURN;
+            if (ws_send_text(tls, "{\"type\":\"input_audio_buffer.commit\"}") != 0) { s_tx_fail = "commit发送失败"; break; }
+            if (ws_send_text(tls, "{\"type\":\"response.create\"}") != 0) { s_tx_fail = "create发送失败"; break; }
+            ESP_LOGI(TAG, "PTT 提交:commit+create 已发");
+            worked = true;
+        }
+        // ②pong 回执
+        if (s_pong_len) {
+            uint8_t n = s_pong_len; s_pong_len = 0;
+            if (ws_write_frame(tls, 0xA, s_pong_pl, n) != 0) { s_tx_fail = "pong发送失败"; break; }
+            worked = true;
+        }
+        // ③上行音频:有货就发,拥塞卡顿只停本任务
+        if (s_up && xStreamBufferBytesAvailable(s_up) > 0) {
+            size_t before = xStreamBufferBytesAvailable(s_up);
+            if (qw_send_uplink(tls, txbuf) != 0) { s_tx_fail = "上行发送失败"; break; }
+            tx_bytes += before < QW_UP_CHUNK ? before : QW_UP_CHUNK;
+            worked = true;
+        }
+        int64_t now = esp_timer_get_time();
+        if (now - last_log >= 2000000) {
+            ESP_LOGI(TAG, "tx_pcm=%uB/s free=%u",
+                     (unsigned)(tx_bytes * 1000000ULL / (uint64_t)(now - last_log)),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+            tx_bytes = 0;
+            last_log = now;
+        }
+        if (!worked) vTaskDelay(pdMS_TO_TICKS(15));
+    }
+    s_tx_tls = NULL;                          // 收口旗标:RX 侧据此 join
+    esp_task_wdt_delete(NULL);
+    vTaskDelete(NULL);
+}
+
 static void qw_task(void *arg) {
     (void)arg;
     esp_tls_t *tls = NULL;
     const char *failmsg = NULL;
     char *rxbuf = NULL, *txbuf = NULL;   // 先声明后赋值:守卫 goto 不得跳过初始化
+    bool tx_spawned = false;
     // 守卫先于一切分配:原序先吞 20K+ 缓冲再查,守卫形同虚设反成自杀闸(2026-11-26 六连败);
     // 先查再分,不足则白手退出,碎片不被本任务加剧
     bool wdt_added = false;
@@ -524,48 +597,20 @@ static void qw_task(void *arg) {
         demo_stream_ds_notify(0, "Qwen会话已开");
     }
 
+    // 2026-11-27 收发分家:ACTIVE 落定后起 TX 任务,TLS 写路全归它。
+    // 本任务自此只管 RX/事件,写拥塞不再冻结应答流。
+    s_tx_tls = tls;
+    if (xTaskCreate(qw_tx_task, "qwen_tx", 4096, NULL, 6, NULL) != pdPASS) {
+        failmsg = "内存不足建TX任务"; s_tx_tls = NULL; goto out;
+    }
+    tx_spawned = true;
+
     esp_task_wdt_add(NULL);               // 2026-11-26 判官提示:qwen 任务亦注册,卷入锁死即收尸
     wdt_added = true;
-    size_t tx_bytes = 0;
-    int64_t last_tx_log = esp_timer_get_time();
     while (!s_stop) {
         esp_task_wdt_reset();
-        // 按住打断的 response.cancel 由此发(单写者原则:UI 线程不碰 TLS 写路)
-        if (s_cancel_req) {
-            s_cancel_req = false;
-            if (ws_send_text(tls, "{\"type\":\"response.cancel\"}") != 0) { failmsg = "cancel发送失败"; goto out; }
-            ESP_LOGI(TAG, "按住打断:cancel 已发");
-        }
-        // 短按弃发(2026-11-27):先弃本地尾帧再发 clear——服务端把已到残音一并清空,
-        // 之后重录的帧不受污染。clear 在 manual 模式合法(PoC 未测,服务端文档列其为客户端事件)。
-        if (s_clear_req) {
-            s_clear_req = false;
-            if (s_up) xStreamBufferReset(s_up);
-            if (ws_send_text(tls, "{\"type\":\"input_audio_buffer.clear\"}") != 0) { failmsg = "clear发送失败"; goto out; }
-            ESP_LOGI(TAG, "短按弃发:clear 已发");
-        }
-        // PTT 松开提交:先排空上行尾帧再 commit,否则句尾一截落在 buffer 外
-        if (s_turn_req && s_up && xStreamBufferBytesAvailable(s_up) == 0) {
-            s_turn_req = false;
-            if (ws_send_text(tls, "{\"type\":\"input_audio_buffer.commit\"}") != 0) { failmsg = "commit发送失败"; goto out; }
-            if (ws_send_text(tls, "{\"type\":\"response.create\"}") != 0) { failmsg = "create发送失败"; goto out; }
-            ESP_LOGI(TAG, "PTT 提交:commit+create 已发");
-        }
-        // 上行尽量清空(每拍最多 4 帧,防饿死下行)
-        for (int i = 0; i < 4 && !s_stop; i++) {
-            if (!s_up || xStreamBufferBytesAvailable(s_up) == 0) break;
-            size_t avail = xStreamBufferBytesAvailable(s_up);
-            if (qw_send_uplink(tls, txbuf) != 0) { failmsg = "上行发送失败"; goto out; }
-            tx_bytes += avail < QW_UP_CHUNK ? avail : QW_UP_CHUNK;
-        }
-        int64_t now_us = esp_timer_get_time();
-        if (now_us - last_tx_log >= 2000000) {
-            ESP_LOGI(TAG, "tx_pcm=%uB/s free=%u",
-                     (unsigned)(tx_bytes * 1000000ULL / (uint64_t)(now_us - last_tx_log)),
-                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
-            tx_bytes = 0;
-            last_tx_log = now_us;
-        }
+        // TX 侧写死=会话死因,认领即出
+        if (s_tx_fail) { failmsg = s_tx_fail; break; }
         static int64_t last_hb;
         if (esp_timer_get_time() - last_hb > 5000000) {
             last_hb = esp_timer_get_time();
@@ -585,8 +630,15 @@ out:
     if (wdt_added) esp_task_wdt_delete(NULL);
     bool was_active = (s_state == QW_ACTIVE);
     s_state = QW_CLOSING;
+    // TX 收口:先置 stop 令其自退,join 后(TLS 写路再无并发)方可发 close+毁 context
+    if (tx_spawned) {
+        s_stop = true;
+        int wait = 200;                              // 最多 2s:写死循环最长单帧 3s 超时+重试链
+        while (s_tx_tls && wait-- > 0) vTaskDelay(pdMS_TO_TICKS(10));
+        tx_spawned = false;
+    }
     if (tls) {
-        if (was_active) ws_write_frame(tls, 0x8, NULL, 0);
+        if (was_active && !s_tx_fail) ws_write_frame(tls, 0x8, NULL, 0);
         esp_tls_conn_destroy(tls);
     }
     vTaskDelay(pdMS_TO_TICKS(60));        // 等 audio_task 摘钩子
@@ -596,7 +648,7 @@ out:
     if (s_up)   { vStreamBufferDelete(s_up); s_up = NULL; }
     free(s_arena); s_arena = NULL;
     s_responding = false; s_playing = false;
-    s_user_hold = false; s_cancel_req = false; s_turn_req = false; s_clear_req = false;
+    s_user_hold = false; s_pend = 0;
     s_state = QW_IDLE;
     if (failmsg) {
         ESP_LOGW(TAG, "session fail: %s free=%u maxblk=%u", failmsg,
@@ -622,7 +674,7 @@ void qw_open(void) {
     prov_get("qkey", k, sizeof(k));
     snprintf(s_auth, sizeof(s_auth), "Bearer %s", k);
     snprintf(s_host, sizeof(s_host), "cn-beijing.maas.qianwenaiapi.com");   // 千问云无空间ID,域名固定
-    s_stop = false;
+    s_stop = false; s_tx_fail = NULL; s_tx_tls = NULL; s_pend = 0; s_pong_len = 0;
     memset(&s_rx, 0, sizeof(s_rx));          // 新 TCP 流帧边界重起,残态勿入新会话
     s_aud_stream_on = false; s_play_primed = false;
     s_state = QW_CONNECTING;
