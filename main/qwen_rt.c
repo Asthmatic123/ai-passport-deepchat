@@ -292,7 +292,7 @@ static void handle_event(esp_tls_t *tls, char *js) {
         // 按官方建议:立即清播环+取消,避免自激循环。
         if (s_play) xStreamBufferReset(s_play);
         s_play_primed = false;
-        if (s_responding) ws_send_text(tls, "{\"type\":\"response.cancel\"}");
+        if (s_responding) s_pend |= QW_PEND_CANCEL;   // 2026-11-27:写路全归 TX 任务,RX 落笔即破单写者铁律
         s_responding = false;
         ESP_LOGW(TAG, "speech_started: 播放被打断(疑回声漏/插话)");
         return;
