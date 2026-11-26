@@ -1,9 +1,9 @@
 // main/qwen_rt.c —— Qwen realtime 实时语音通路(爵爷 2026-11-25 批,大肥鱼-掌门终案)。
 //
-// 交互终案:按键 toggle 开/关会话;server_vad 自动分轮;播报期上行免发(喇叭响时上行不入队,
-// 防回声污染转写→防自激);2026-11-26 爵爷定「按住打断」(同 DS 交互,授权试行):
-// 会话中按住 OK=清播+response.cancel+上行放行录入(回声残响并入录入流,按键确定性打断不靠 VAD 猜),
-// 松开恢复门控;静默期vad免提说话照旧。
+// 交互终案(2026-11-26 爵爷准):PTT 回合模式——turn_detection=null,轮次边界全由按键定。
+// 会话 toggle 开/关照旧;会话中按住 OK=录音(上行仅此期放行),松开=commit+response.create 成轮;
+// 播报中按住=先 response.cancel+清播环+弃在途残音(gen/suppress),再录新轮。
+// 免提 vad 整路废除:无气口切轮、无环境音污染、无回声自激——打断确定性全在按键。
 // 与 DeepSeek 链路互斥:开 qwen 会话须 ds 在 IDLE(demo_stream 调度保证)。
 //
 // 协议(千问云官方 2026-11-25,爵爷亲贴):wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/realtime?model=<m>,
@@ -42,7 +42,6 @@
 #define QW_UPQ_CAP     (QW_UP_CHUNK * 2)  // 上行队列 160ms(80ms×2):整帧+NODELAY 后排空极快,320ms 过奢徒占 arena(2026-11-26)
 #define QW_RXBUF_CAP   4096             // WS 文本帧缓冲 4K;超长 audio.delta 由 on_body 流式分段解码,绝不截断
 #define QW_TXBUF_CAP   4096             // 上行 JSON 帧(2560B PCM→3416B b64+壳<200B);兼纳 session.update ~2K
-#define QW_TAIL_US     500000           // 播报尾护:播毕再门控 0.5s(官方示例同值)
 
 static const char *TAG = "qwen";
 static volatile qw_state_t s_state = QW_IDLE;
@@ -50,9 +49,9 @@ static volatile bool s_stop;
 static char s_host[96];
 static char s_auth[160];
 static volatile bool s_responding;
-static int64_t s_gate_until;            // 门控截止(us):最近音频增量 + 尾护
 static volatile bool s_user_hold;       // 按住 OK 中:UI 线程写,audio/qw_task 读
 static volatile bool s_cancel_req;      // 按住沿置位,qw_task 消费后发 response.cancel(单写者原则)
+static volatile bool s_turn_req;        // 松开沿置位,qw_task 消费后发 commit+response.create 成轮(PTT 核心)
 static volatile uint32_t s_audio_gen;   // 打断代数:qw_hold/speech_started 自增,流在途残音照此弃(2026-11-26 僵尸音根修)
 static volatile bool s_suppress;        // 打断后弃音中:整帧直解路径照此吞(流式路径用 s_stream_gen 自查);response.done 落地解封
 static StreamBufferHandle_t s_play;
@@ -103,15 +102,18 @@ void qw_hold(bool on) {
         s_user_hold = true;
         ESP_LOGI(TAG, "按住打断按下:清播+cancel+放开上行 gen=%u", (unsigned)s_audio_gen);
     } else if (!on) {
+        if (s_user_hold && s_state == QW_ACTIVE) s_turn_req = true;   // 松开=提交本轮(commit+create 由 qw_task 发)
         s_user_hold = false;
     }
 }
+
+bool qw_holding(void) { return s_user_hold; }
 
 int qw_ui_state(void) {
     switch (s_state) {
     case QW_CONNECTING:
     case QW_CLOSING:  return 2;
-    case QW_ACTIVE:   return s_playing ? 3 : 1;
+    case QW_ACTIVE:   return s_user_hold ? 1 : (s_playing ? 3 : 1);   // PTT:按住=录音态(1红),播报=3,余=1(待说话)
     default:          return 0;
     }
 }
@@ -212,7 +214,6 @@ static void on_ws_body_chunk(void *cb_ctx, const char *buf, size_t len, bool fin
         s_stream_gen = s_audio_gen;
         s_b64_st = 0; s_b64_acc = 0; s_has_odd = false;
         s_responding = true;
-        s_gate_until = esp_timer_get_time() + QW_TAIL_US;
         start = p + 9;
     } else {
         start = buf;
@@ -245,7 +246,6 @@ static void handle_event(esp_tls_t *tls, char *js) {
         if (blen < 8) return;
         if (s_suppress) { s_aud_drop += blen; return; }   // 打断后残音:照吞照弃(等 response.done 落地)
         s_responding = true;
-        s_gate_until = esp_timer_get_time() + QW_TAIL_US;
         int st = 0; uint32_t acc = 0; s_has_odd = false;
         push_audio_b64(p, blen, &st, &acc);
         s_has_odd = false;
@@ -478,7 +478,7 @@ static void qw_task(void *arg) {
             "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
             "\"input_audio_format\":\"pcm\",\"output_audio_format\":\"pcm\","
             "\"instructions\":\"%s\","
-            "\"turn_detection\":{\"type\":\"server_vad\",\"threshold\":0.5,\"silence_duration_ms\":800}}}",
+            "\"turn_detection\":null}}",   // PTT:null=手动 commit 模式(百晓道人调研 2026-11-26:官方原生 push-to-talk,仅首发音频前可设)
             QW_VOICE, esc);
         if (sl >= QW_TXBUF_CAP) { failmsg = "配置帧溢出"; goto out; }
         if (ws_send_text(tls, txbuf) != 0) { failmsg = "配置发送失败"; goto out; }
@@ -499,6 +499,13 @@ static void qw_task(void *arg) {
             s_cancel_req = false;
             if (ws_send_text(tls, "{\"type\":\"response.cancel\"}") != 0) { failmsg = "cancel发送失败"; goto out; }
             ESP_LOGI(TAG, "按住打断:cancel 已发");
+        }
+        // PTT 松开提交:先排空上行尾帧再 commit,否则句尾一截落在 buffer 外
+        if (s_turn_req && s_up && xStreamBufferBytesAvailable(s_up) == 0) {
+            s_turn_req = false;
+            if (ws_send_text(tls, "{\"type\":\"input_audio_buffer.commit\"}") != 0) { failmsg = "commit发送失败"; goto out; }
+            if (ws_send_text(tls, "{\"type\":\"response.create\"}") != 0) { failmsg = "create发送失败"; goto out; }
+            ESP_LOGI(TAG, "PTT 提交:commit+create 已发");
         }
         // 上行尽量清空(每拍最多 4 帧,防饿死下行)
         for (int i = 0; i < 4 && !s_stop; i++) {
@@ -545,7 +552,7 @@ out:
     if (s_up)   { vStreamBufferDelete(s_up); s_up = NULL; }
     free(s_arena); s_arena = NULL;
     s_responding = false; s_playing = false;
-    s_user_hold = false; s_cancel_req = false;
+    s_user_hold = false; s_cancel_req = false; s_turn_req = false;
     s_state = QW_IDLE;
     if (failmsg) {
         ESP_LOGW(TAG, "session fail: %s free=%u maxblk=%u", failmsg,
@@ -596,14 +603,11 @@ void qw_close(void) {
 // cur_sr 非 16k(切换瞬间)时本拍丢弃,防错率音进上行 ──
 bool qw_audio_tick(const int16_t *mic, size_t bytes, uint32_t cur_sr) {
     if (s_state != QW_ACTIVE || !s_up) return false;
-    // 2026-11-26 根修(上行发送失败案):播报期上行免发零帧——
-    // 零帧占满上行带宽(播报+尾护占 90% 时间)却对 vad 毫无用处,纯属烧吞吐,
-    // 服务器音频洪流期正是它挤死写路。免发:吞吐立省一半,回声污染亦根除。
-    // 代价:插话本就听不见(零帧亦然),无损失;vad 计时连续性服务端自理。
-    // 按住 OK 录入期门控旁路:打断确定性由按键保证,喇叭已清,残响转瞬即逝。
-    if (cur_sr != 16000 || (!s_user_hold && (s_responding || esp_timer_get_time() < s_gate_until))) {
+    // 2026-11-26 PTT 终案:上行唯按住 OK 期放行——免提 vad 全废,
+    // 环境音/回声/气口切轮三大乱源同除。余时帧照收保 RX 队列不溢,只是不入上行队。
+    if (cur_sr != 16000 || !s_user_hold) {
         s_playing = s_responding || (s_play && xStreamBufferBytesAvailable(s_play) > 0);
-        return true;                       // 帧照收(保 RX 队列不溢),只是不入上行队
+        return true;
     }
     uint8_t out[QW_UP_CHUNK];
     size_t ob = bytes < sizeof(out) ? bytes : sizeof(out);

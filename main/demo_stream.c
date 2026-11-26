@@ -114,7 +114,8 @@ bool demo_stream_ui_text(char *buf, size_t cap) {
     int qs = qw_ui_state();
     switch (demo_stream_ui_state()) {
     case 0: snprintf(buf, cap, qw_ready() ? "按确定键对话" : "按住确定键说话"); break;   // qwen 键备妥改 toggle 提示
-    case 1: snprintf(buf, cap, qs ? "聆听中 %02d s" : "正在录音 %02d s", demo_stream_rec_secs()); break;
+    // PTT(2026-11-26):qwen 会话非播报非按住时卡示「按住说话」——免提已废,勿再示「聆听中」误导
+    case 1: snprintf(buf, cap, qs ? (qw_holding() ? "录音中 %02d s" : "按住说话") : "正在录音 %02d s", demo_stream_rec_secs()); break;
     case 2: snprintf(buf, cap, qs ? "连接中 %ds" : "识别中 %ds", demo_stream_ui_secs()); break;   // 二-1:带秒数,在动
     case 4: {                                      // 等久了要给解释与剩余预期,否则像卡死
         int left = 65 - demo_stream_ui_secs();     // 65s 为 THINK 看门狗兜底
@@ -302,9 +303,11 @@ static void ds_ui_update(void) {
     uint32_t col = 0x505058;
     if (qw_busy()) {                        // qwen 会话优先(2026-11-25 toggle 终案)
         int qs = qw_ui_state();
-        if (qs == 1)      { txt = "聆听中"; col = 0xFF5A5A; }
-        else if (qs == 3) { txt = "回答中"; col = 0x30C080; }
-        else              { txt = "连接中"; col = 0xFFB020; }
+        // PTT(2026-11-26):免提已废——待说话示「按住说话」中性色,按住录音才红,播报绿
+        if (qs == 3)      { txt = "回答中"; col = 0x30C080; }
+        else if (qs == 2) { txt = "连接中"; col = 0xFFB020; }
+        else if (qw_holding()) { txt = "录音中"; col = 0xFF5A5A; }
+        else              { txt = "按住说话"; col = 0x8890A0; }
     } else switch (ds_state()) {
     case DS_REC:   txt = "录音中"; col = 0xFF5A5A; break;   // 红:REC
     case DS_THINK: txt = strstr(s_ds_status, "识别") ? "识别中" : "思考中";
