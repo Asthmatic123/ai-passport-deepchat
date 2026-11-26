@@ -51,6 +51,7 @@ static char s_host[96];
 static char s_auth[160];
 static volatile bool s_responding;
 static volatile bool s_user_hold;       // 按住 OK 中:UI 线程写,audio/qw_task 读
+static volatile bool s_want_reopen;   // 会话死因置位,主循环捡走自动重开
 static volatile int s_pend;               // bit0=cancel bit1=clear bit2=turn(commit+create):UI/RX 置位,TX 消费
 #define QW_PEND_CANCEL 1
 #define QW_PEND_CLEAR  2
@@ -651,6 +652,7 @@ out:
     s_user_hold = false; s_pend = 0;
     s_state = QW_IDLE;
     if (failmsg) {
+        s_want_reopen = true;               // 死因非用户关:主循环自动重开
         ESP_LOGW(TAG, "session fail: %s free=%u maxblk=%u", failmsg,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
@@ -662,10 +664,17 @@ out:
     vTaskDelete(NULL);
 }
 
+bool qw_want_reopen(void) { bool r = s_want_reopen; s_want_reopen = false; return r; }
+extern bool demo_stream_wifi_ok(void);
 void qw_open(void) {
     if (!qw_ready()) {
         demo_stream_ds_notify(0, "Qwen未配置key");
         demo_stream_ds_notify(3, "Qwen未配置key");
+        return;
+    }
+    if (!demo_stream_wifi_ok()) {
+        demo_stream_ds_notify(0, "WiFi未连,连上再试");
+        demo_stream_ds_notify(3, "WiFi未连,连上再试");
         return;
     }
     if (s_state != QW_IDLE) return;

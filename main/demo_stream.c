@@ -59,6 +59,7 @@ static volatile bool s_icon_pressed;      // OK 按下态(仅绘制用)
 static volatile bool s_mic_held;          // mic 物理按住期(2026-11-23 爵爷令:仅此段锁键)
 
 int  demo_stream_icon_sel(void) { return s_icon_sel; }
+bool demo_stream_wifi_ok(void) { return s_wifi_ok; }
 int  demo_stream_volume(void) { return s_volume; }        // 音量百分比
 bool demo_stream_icon_pressed(void) { return s_icon_pressed; }
 // 卡状态六态(规范第 5 节):0待机 1录音 2识别 3用户上屏 4思考 5回答
@@ -503,6 +504,17 @@ static void stream_task(void *arg) {
             next_wifi_retry = now + (int64_t)backoff_s * 1000000;
         }
         if (s_wifi_ok) backoff_s = 5;
+        // qwen 会话自动重开(2026-11-27):死于断链/拥塞的会话,wifi 回稳后 3s 再起,
+        // 勿让爵爷手动重连。限频 8s 一次防连击;无双击关意图(qw_busy 为假时才开)。
+        static int64_t next_qw_reopen;
+        if (s_wifi_ok && now >= next_qw_reopen && !qw_busy()) {
+            extern bool qw_want_reopen(void);
+            if (qw_want_reopen()) {
+                next_qw_reopen = now + 8000000;
+                ESP_LOGI("stream", "qwen 自动重开");
+                qw_open();
+            }
+        }
         static int64_t last_hb;
         if (now - last_hb > 5000000) {               // 心跳:锁可用性/状态(诊「键无反应」)
             last_hb = now;
