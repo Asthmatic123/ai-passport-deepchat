@@ -33,6 +33,69 @@ static void test_ws_body_cb(void *ctx, const char *buf, size_t len, bool final) 
 }
 
 int main(void) {
+    {
+        assert(qw_uplink_chunk_bytes(1280, 2560, false) == 0);
+        assert(qw_uplink_chunk_bytes(2560, 2560, false) == 2560);
+        assert(qw_uplink_chunk_bytes(5120, 2560, false) == 2560);
+        assert(qw_uplink_chunk_bytes(3840, 2560, true) == 2560);
+        assert(qw_uplink_chunk_bytes(1280, 2560, true) == 1280);
+        assert(qw_uplink_chunk_bytes(0, 2560, true) == 0);
+    }
+    {
+        qw_ptt_t p = {0};
+        assert(qw_ptt_key(&p, true, 1000) == QW_PTT_NONE);
+        assert(qw_ptt_key(&p, false, 500000) == QW_PTT_NONE);
+        qw_ptt_mic_ready(&p, 510000);
+        assert(!p.recording);
+        assert(qw_ptt_expire(&p, 510000) == QW_PTT_NONE);
+
+        p = (qw_ptt_t){0};
+        assert(qw_ptt_key(&p, true, 600000) == QW_PTT_NONE);
+        qw_ptt_mic_ready(&p, 900000);
+        assert(qw_ptt_key(&p, false, 1000000) == QW_PTT_NONE);
+        assert(qw_ptt_key(&p, false, 1100000) == QW_PTT_NONE);
+        assert(p.recording);
+        assert(qw_ptt_key(&p, true, 1249999) == QW_PTT_NONE);
+        assert(p.started == 900000);
+        assert(qw_ptt_key(&p, false, 1300000) == QW_PTT_NONE);
+        assert(qw_ptt_expire(&p, 1549999) == QW_PTT_NONE);
+        assert(qw_ptt_expire(&p, 1550000) == QW_PTT_SUBMIT);
+        assert(qw_ptt_expire(&p, 1550000) == QW_PTT_NONE);
+
+        p = (qw_ptt_t){0};
+        assert(qw_ptt_key(&p, true, 1600000) == QW_PTT_NONE);
+        qw_ptt_mic_ready(&p, 1700000);
+        assert(qw_ptt_key(&p, false, 1750000) == QW_PTT_NONE);
+        assert(qw_ptt_expire(&p, 2000000) == QW_PTT_CLEAR);
+
+        p = (qw_ptt_t){0};
+        assert(qw_ptt_key(&p, true, 2100000) == QW_PTT_NONE);
+        qw_ptt_mic_ready(&p, 2100010);
+        assert(qw_ptt_key(&p, false, 2500000) == QW_PTT_NONE);
+        assert(qw_ptt_key(&p, true, 2750000) == QW_PTT_SUBMIT);
+        assert(p.down && !p.recording);
+
+        assert(!qw_idle_expired(179999, 0));
+        assert(qw_idle_expired(180000, 0));
+        assert(qw_idle_expired(179000, UINT32_MAX - 999));
+    }
+    // ── 流式字幕追加:容量边界不得劈开 UTF-8 ──
+    {
+        char acc[15] = "";
+        assert(qw_text_append(acc, sizeof(acc), "蓝色") == 6);
+        assert(!strcmp(acc, "蓝色"));
+        assert(qw_text_append(acc, sizeof(acc), "雨伞") == 12);
+        assert(!strcmp(acc, "蓝色雨伞"));
+        assert(qw_text_append(acc, sizeof(acc), "苹果") == 12);   // 只剩 2 空间,整字「苹」放不下
+        assert(!strcmp(acc, "蓝色雨伞"));
+
+        char tiny[3] = "";
+        assert(qw_text_append(tiny, sizeof(tiny), "蓝") == 0);
+        assert(!strcmp(tiny, ""));
+        tiny[0] = 0;
+        assert(qw_text_append(tiny, sizeof(tiny), "蓝色") == 0); // 3 容量只有 2 可用,不吐半个「蓝」
+        assert(!strcmp(tiny, ""));
+    }
     // ── base64 编解码环回(含非 3 倍数长度) ──
     for (size_t n = 1; n <= 64; n++) {
         uint8_t src[64], dst[64];

@@ -1,5 +1,6 @@
 idf_component_register(
     SRCS "main.c"
+         "test_stream_only.c"
          "demo_navigation.c"
          "ui_pixel.c"
          "ui_pixel_math.c"
@@ -7,6 +8,7 @@ idf_component_register(
          "demo_pixel.c"
          "pix_img.c"
          "demo_stream.c"
+         "stream_video.c"
          "deepseek.c"
          "qwen_rt.c"
          "demo_button.c"
@@ -22,5 +24,5 @@ idf_component_register(
          "tjpgd/tjpgd.c"
     INCLUDE_DIRS "."
     EMBED_FILES "playback_frames.bin" "idle240.bin"
-    REQUIRES bsp bt esp_event esp_hw_support esp_netif esp_timer esp_wifi nvs_flash esp_http_client esp_http_server esp_partition esp-tls
+    REQUIRES bsp bt esp_rom esp_event esp_hw_support esp_netif esp_timer esp_wifi nvs_flash esp_http_client esp_http_server esp_partition esp-tls
 )

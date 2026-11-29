@@ -20,6 +20,7 @@ void ds_turn_abort(void);            // 退出页/挂断:请求中止,最多等 
 bool ds_session_active(void);        // B 案会话中(答完自动续录)
 void ds_hangup(void);                // 长按 OK:挂断会话清上下文
 void ds_selftest(void);             // 上云链路自检:静音走一遍 ASR,只打日志
-int  ds_hist_doc(char *buf, size_t cap);  // 全页浏览:flash 会话史拼成可读文本(已按14字折行),返回字节数,-1=无
+void ds_hist_init(void);             // 进对话页前绑定/扫描 flash 会话史(不依赖 DS key)
+int  ds_hist_doc(char *buf, size_t cap);  // 全页浏览:flash 会话史拼成可读文本(已按14字折行),返回字节数,-1=无,-2=内存不足
 bool ds_feed_mic(const int16_t *pcm, size_t bytes);   // 录音期 audio_task 调
 size_t ds_play_drain(uint8_t *dst, size_t cap);       // 播放期 audio_task 调(非阻塞)

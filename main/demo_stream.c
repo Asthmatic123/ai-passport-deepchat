@@ -10,6 +10,7 @@
 #include "bsp_battery.h"
 #include "deepseek.h"
 #include "qwen_rt.h"
+#include "stream_video.h"
 #include "ui_pixel.h"
 #include "esp_lcd_panel_ops.h"
 #include "driver/usb_serial_jtag.h"
@@ -64,24 +65,33 @@ int  demo_stream_volume(void) { return s_volume; }        // 音量百分比
 bool demo_stream_icon_pressed(void) { return s_icon_pressed; }
 // 卡状态六态(规范第 5 节):0待机 1录音 2识别 3用户上屏 4思考 5回答
 // 2026-11-24 bug&spec 第1条真因:s_msg 原仅 64B,回复超 21 汉字即被砍,
-// 屏上自然「只看到开头几行」。扩到 1024(与 DS_TEXT_CAP 同量级),+960B .bss。
+// 屏上自然「只看到开头几行」。2026-11-30 单盒案(爵爷拍板):双盒借块已删——dyn 堆块只给
+// qwen s_reply 聚原文,s_msg 恒静态 1024;剥离只缩不胀,1024 原文剥后恒装得下。
 static char s_msg[1024];                     // 最新一句(不分身份,新句顶旧句)
 static int64_t s_ds_since;                   // 本轮状态进入时刻:ui_text 判「思考多久」换文案
 static volatile int s_msg_from;              // 0=用户 1=agent(决定卡文字色)
 static volatile bool s_asr_got;              // 本轮 ASR 已出字(出字即上屏,勿等回复)
 static int64_t s_rec_t0;                     // 录音起点(算 02s)
+#define ASR_HOLD_US 2000000                  // 用户原话上屏后至少保留 2s,回复文本不抢屏(声音不延迟)
+static char s_agent_wait[1024];              // ASR 保留窗内先到的 agent 文本
+static volatile bool s_agent_waiting;
+static int64_t s_asr_show_us;                // 本轮用户 ASR 上屏时刻
 int demo_stream_ui_state(void) {
-    // qwen 会话优先(qw_ui_state:1听 2连/等 3播 → 卡态 1红/2青/5白)
-    // 2026-11-27 按住显示不明根修:按住=录音态最优先——s_msg 残留末句原压过「录音中」,
-    // 打断插话时屏上只看到对话末句不见红字。松手即回播报/末句逻辑;s_rec_t0 每按重起。
     int qs = qw_ui_state();
     if (qs) {
-        if (qw_holding()) {
+        if (qw_state() == QW_CONNECTING) {          // 连接状态压过上一句残留
+            s_rec_t0 = 0;
+            return 2;
+        }
+        if (qw_holding()) {                         // 只有真供 mic 后才算录音
             if (!s_rec_t0) s_rec_t0 = esp_timer_get_time();
-            return 1;                        // 录音中(红),计时从本按起
+            return 1;
         }
         s_rec_t0 = 0;
-        return qs == 3 ? 5 : (qs == 2 ? 2 : (s_msg[0] ? (s_msg_from ? 5 : 3) : 1));
+        if (qs == 2) return 2;                      // 等 mic:连接中浅色,勿被旧错染红
+        if (qw_state() == QW_ACTIVE && s_msg[0] && s_msg_from == 2) return 6;
+        if (s_msg[0]) return s_msg_from ? 5 : 3;   // ASR 保留期内即使 TTS 已开播,用户原话仍是暖金
+        return qs == 3 ? 5 : 0;
     }
     ds_state_t st = ds_state();
     if (st == DS_REC) { if (!s_rec_t0) s_rec_t0 = esp_timer_get_time(); return 1; }
@@ -114,33 +124,49 @@ int demo_stream_ui_tone(void) {
     default: return 0;                      // 待机/答话:象牙白
     }
 }
-bool demo_stream_ui_text(char *buf, size_t cap) {
-    if (!buf || cap < 2) return false;
-
-
+static char s_ui_scratch[128];              // 状态文案暂存;正文态不走它,直取 s_msg 指针(静态 1024)
+// 只读指针版:正文态返回 s_msg 本体(会话期堆块/静态兜底皆可),状态文案落 s_ui_scratch。
+// 调用方不得改写返回值;指针在下次 msg_store/clear 前有效。
+const char *demo_stream_ui_text_ref(void) {
     int qs = qw_ui_state();
     switch (demo_stream_ui_state()) {
-    case 0: snprintf(buf, cap, qw_ready() ? "按确定键对话" : "按住确定键说话"); break;   // qwen 键备妥改 toggle 提示
-    // PTT(2026-11-26):qwen 会话非播报非按住时卡示「按住说话」——免提已废,勿再示「聆听中」误导
-    case 1: snprintf(buf, cap, qs ? (qw_holding() ? "录音中 %02d s" : "按住说话") : "正在录音 %02d s", demo_stream_rec_secs()); break;
-    case 2: snprintf(buf, cap, qs ? "连接中 %ds" : "识别中 %ds", demo_stream_ui_secs()); break;   // 二-1:带秒数,在动
+    case 0: snprintf(s_ui_scratch, sizeof(s_ui_scratch), "按住确定键说话"); break;
+    // PTT:qwen 会话非播报非按住时卡示「按住说话」;DS 录音仍走原秒数文案
+    case 1: snprintf(s_ui_scratch, sizeof(s_ui_scratch), qs ? (qw_holding() ? "录音中 %02d s" : "按住说话") : "正在录音 %02d s", demo_stream_rec_secs()); break;
+    case 2:
+        if (qs) {
+            if (qw_state() == QW_CONNECTING)
+                snprintf(s_ui_scratch, sizeof(s_ui_scratch), s_icon_pressed ? "连接中，请按住" : "连接中");
+            else if (qw_waiting_for_mic()) snprintf(s_ui_scratch, sizeof(s_ui_scratch), "准备录音");
+            else snprintf(s_ui_scratch, sizeof(s_ui_scratch), "识别中");
+        } else {
+            snprintf(s_ui_scratch, sizeof(s_ui_scratch), "识别中 %ds", demo_stream_ui_secs());
+        }
+        break;
     case 4: {                                      // 等久了要给解释与剩余预期,否则像卡死
         int left = 65 - demo_stream_ui_secs();     // 65s 为 THINK 看门狗兜底
         if (left < 0) left = 0;
-        if (demo_stream_ui_secs() > 8) snprintf(buf, cap, "还在查 再等 %ds", left);
-        else snprintf(buf, cap, "思考中 %ds", demo_stream_ui_secs());
+        if (demo_stream_ui_secs() > 8) snprintf(s_ui_scratch, sizeof(s_ui_scratch), "还在查 再等 %ds", left);
+        else snprintf(s_ui_scratch, sizeof(s_ui_scratch), "思考中 %ds", demo_stream_ui_secs());
         break;
     }
-    default: strncpy(buf, s_msg, cap - 1); buf[cap - 1] = 0; break;
+    default: return s_msg; break;
     }
-    return buf[0] != 0;
+    return s_ui_scratch;
+}
+bool demo_stream_ui_text(char *buf, size_t cap) {
+    if (!buf || cap < 2) return false;
+    const char *t = demo_stream_ui_text_ref();
+    if (!t[0]) return false;
+    strncpy(buf, t, cap - 1); buf[cap - 1] = 0;
+    return true;
 }
 // 绘制签名:选中/按下/六态/秒数 任一变化 → 重贴。秒数只在卡上真显示秒的三态(录音1/识别2/思考4)才跳,
 // 待机与播报不跳,免每秒整图重刷(爵爷 2026-11-25:读秒不该整图刷新,只该改数字)
 int demo_stream_ui_sig(void) {
     int st = demo_stream_ui_state();
-    int sec = (st == 1 || st == 2 || st == 4) ? (demo_stream_ui_secs() & 63) : 0;
-    return ((demo_stream_icon_sel() * 2 + (s_icon_pressed ? 1 : 0)) * 7 + st) * 64 + sec;
+    int sec = st == 1 ? demo_stream_rec_secs() : (st == 2 || st == 4 ? demo_stream_ui_secs() : 0);
+    return ((demo_stream_icon_sel() * 2 + (s_icon_pressed ? 1 : 0)) * 7 + st) * 64 + (sec & 63);
 }
 static volatile bool s_paused;            // 对话激活→停推流收/刷
 static inline bool stream_paused(void);   // 前向声明(stream_task 在用)
@@ -213,15 +239,53 @@ void demo_stream_md_strip(const char *src, char *dst, size_t cap) {
     dst[o] = 0;
 }
 
-static void msg_store(char *dst, size_t cap, const char *txt) {
-    char clean[1024];
-    demo_stream_md_strip(txt, clean, sizeof(clean));
-    txt = clean;
+static void msg_copy_trunc(char *dst, size_t cap, const char *txt) {
     size_t n = strlen(txt); if (n > cap - 1) n = cap - 1;
     while (n && (((unsigned char)txt[n]) & 0xC0) == 0x80) n--;   // 勿劈开 UTF-8 尾字
     memcpy(dst, txt, n); dst[n] = 0;
+}
+static void msg_copy_clean(char *dst, size_t cap, const char *txt) {
+    char clean[1024 + 64];    // 单盒案:dyn 原文上限 1024,剥后更短,1088 栈恒够;调用栈最深 qw_task 8192
+    demo_stream_md_strip(txt, clean, sizeof(clean));
+    msg_copy_trunc(dst, cap, clean);
+}
+
+// preserve_growth 用于流式字幕:同一句只是在尾部变长时保留当前页;
+// 新句、身份切换或内容被改写时仍回第一页。
+static void msg_store_ex(char *dst, size_t cap, const char *txt, bool preserve_growth) {
+    char clean[1024 + 64];    // 同上:栈 1088B,免静态 .bss
+    demo_stream_md_strip(txt, clean, sizeof(clean));
+    bool grow = false;
+    if (preserve_growth && dst[0]) {
+        size_t oldn = strlen(dst);
+        grow = strlen(clean) >= oldn && memcmp(clean, dst, oldn) == 0;
+    }
+    msg_copy_trunc(dst, cap, clean);
     s_msg_dirty = true;
-    demo_playback_card_reset();          // 新一句:台词卡回到第一页
+    if (!grow) {
+        s_card_due_us = 0;
+        demo_playback_card_reset();          // 新一句:台词卡回到第一页
+    } else {
+        demo_playback_bubble_refresh();      // 流式变长:保留页码,只重贴
+    }
+}
+static void msg_store(char *dst, size_t cap, const char *txt) {
+    msg_store_ex(dst, cap, txt, false);
+}
+static void ui_show_subtitle(bool is_bot, const char *txt);
+static bool asr_hold_active(int64_t now) {
+    return s_asr_show_us && now - s_asr_show_us < ASR_HOLD_US;
+}
+static void msg_promote_agent_wait(void) {
+    if (!s_agent_waiting || !s_asr_show_us) return;
+    if (!asr_hold_active(esp_timer_get_time())) {
+        s_agent_waiting = false;
+        s_asr_show_us = 0;
+        s_msg_from = 1;
+        msg_store_ex(s_msg, sizeof(s_msg), s_agent_wait, false);
+        ui_show_subtitle(true, s_agent_wait);
+        demo_playback_bubble_refresh();
+    }
 }
 bool demo_stream_msg(int who, char *buf, size_t cap) {
     (void)who;                                   // 只显最新一句,不身份分框
@@ -233,6 +297,8 @@ bool demo_stream_msg(int who, char *buf, size_t cap) {
 bool demo_stream_msg_dirty(void) { bool d = s_msg_dirty; s_msg_dirty = false; return d; }
 // 爵爷 2026-11-24 令:进屏保即清台词卡文字;全屏文字页内容与对话历史不动
 void demo_stream_msg_clear(void) {
+    s_agent_waiting = false;
+    s_asr_show_us = 0;
     if (!s_msg[0]) return;
     s_msg[0] = 0;
     s_msg_from = 0;
@@ -308,9 +374,9 @@ static volatile bool s_ds_status_dirty;
 static void ds_ui_update(void) {
     const char *txt = "对话";
     uint32_t col = 0x505058;
-    if (qw_busy()) {                        // qwen 会话优先(2026-11-25 toggle 终案)
+    if (qw_busy()) {                        // qwen 会话优先(PTT 终案)
         int qs = qw_ui_state();
-        // PTT(2026-11-26):免提已废——待说话示「按住说话」中性色,按住录音才红,播报绿
+        // PTT:待说话示「按住说话」中性色,真供 mic 录音才红,播报绿
         if (qs == 3)      { txt = "回答中"; col = 0x30C080; }
         else if (qs == 2) { txt = "连接中"; col = 0xFFB020; }
         else if (qw_holding()) { txt = "录音中"; col = 0xFF5A5A; }
@@ -334,11 +400,22 @@ static void ui_show_subtitle(bool is_bot, const char *txt);   // 前向:ds_notif
 void demo_stream_ds_notify(int kind, const char *txt) {
     // 2026-11-23:LVGL 字幕标签已按"纯立绘"令全藏,板上显字只走立绘层气泡;
     // dirty 是一次性的,故每次出字都显式强贴一次,勿依赖它。
-    if (kind == 1) { s_msg_from = 0; s_asr_got = true; msg_store(s_msg, sizeof(s_msg), txt ? txt : "");
+    if (kind == 1) { s_asr_show_us = esp_timer_get_time(); s_agent_waiting = false;
+                     s_msg_from = 0; s_asr_got = true; msg_store(s_msg, sizeof(s_msg), txt ? txt : "");
                      ui_show_subtitle(false, txt); demo_playback_bubble_refresh(); return; }
-    if (kind == 2) { s_msg_from = 1; msg_store(s_msg, sizeof(s_msg), txt ? txt : "");
-                     ui_show_subtitle(true, txt); demo_playback_bubble_refresh(); return; }
-    if (kind == 3) { s_msg_from = 2; msg_store(s_msg, sizeof(s_msg), txt ? txt : "");   // 错误:卡上标红
+    if (kind == 2) {
+        if (asr_hold_active(esp_timer_get_time())) {
+            msg_copy_clean(s_agent_wait, sizeof(s_agent_wait), txt ? txt : "");
+            s_agent_waiting = true;               // 声音照常播,文字等用户原话满 2s 再上屏
+            ui_show_subtitle(true, txt);
+            return;
+        }
+        s_agent_waiting = false; s_asr_show_us = 0;
+        s_msg_from = 1; msg_store_ex(s_msg, sizeof(s_msg), txt ? txt : "", true);
+        ui_show_subtitle(true, txt); demo_playback_bubble_refresh(); return;
+    }
+    if (kind == 3) { s_agent_waiting = false; s_asr_show_us = 0;
+                     s_msg_from = 2; msg_store(s_msg, sizeof(s_msg), txt ? txt : "");   // 错误:卡上标红
                      ui_show_subtitle(true, txt); demo_playback_bubble_refresh(); return; }
     strncpy(s_ds_status, txt ? txt : "", sizeof(s_ds_status) - 1);
     s_ds_status[sizeof(s_ds_status) - 1] = 0;
@@ -385,9 +462,17 @@ static void on_got_ip(void *a, esp_event_base_t b, int32_t id, void *d) {
     ip_event_got_ip_t *e = d;
     ESP_LOGI("stream", "IP: " IPSTR, IP2STR(&e->ip_info.ip));
     s_wifi_ok = true;
+    stream_video_wifi_up(true);
+    // WiFi 通即后台守护监听:PC 随时可接入抢占(不可手动退出)
+    { extern bool prov_stream_on(void);
+      if (prov_stream_on()) {
+          if (!stream_video_enter()) ESP_LOGW("stream", "video guard start fail(内存不足)");
+          else ESP_LOGI("stream", "PC推流已开:轻量监听(缓冲等 PC 连上才分配)");
+      } else ESP_LOGI("stream", "PC推流未开(设定页勾选后重启生效)"); }
 }
 static void on_wifi_disc(void *a, esp_event_base_t b, int32_t id, void *d) {
     s_wifi_ok = false;
+    stream_video_wifi_up(false);
     esp_wifi_connect();
 }
 
@@ -434,12 +519,18 @@ static esp_err_t wifi_start(void) {
     return esp_wifi_connect();
 }
 
-// ── 主任务:喂本地轮播并刷状态。推帧/MOSS 已全删(2026-11-23 爵爷令) ──
+// PC 推流断开:重贴原模式(2026-11-28 抢占式)。回调在 svideo 任务上下文,
+// 只置旗标,真重贴在主循环做(避免跨任务碰 LVGL/SPI)。
+static volatile bool s_restore_pending;
+static void on_video_release(void) { s_restore_pending = true; }
+
+// ── 主任务:喂本地轮播并刷状态;WiFi 通后守护监听 :8080,PC 接入自动抢占 ──
 static void stream_task(void *arg) {
     (void)arg;
     // 看门狗(2026-11-26 冻结案):5s 不喂即 panic 收尸——应用层互等死锁再犯必有全尸可验,
     // 不再是无 panic 全哑。panic 后自动重启,板有电池亦能自复。
     esp_task_wdt_add(NULL);
+    stream_video_set_release_cb(on_video_release);
     esp_err_t we = wifi_start();               // WiFi 只为 DeepSeek 云端 API
     if (we != ESP_OK) ESP_LOGW("stream", "wifi start %s", esp_err_to_name(we));
     static bool st_done;                       // 自检:循环内一次性触发,勿阻塞(无网时不能卡住播片)
@@ -457,13 +548,19 @@ static void stream_task(void *arg) {
                 esp_task_wdt_add(NULL);
             }   // 等 IP 后静音走一遍 ASR
         }
-        bool hold = s_page_on || ds_state() != DS_IDLE || qw_busy();
+        if (s_restore_pending) {              // PC 推流断开:重贴原模式
+            s_restore_pending = false;
+            demo_playback_restore();
+            ESP_LOGI("stream", "video released -> restore prev mode");
+        }
+        bool hold = s_page_on || ds_state() != DS_IDLE || qw_busy() || stream_video_active();
         demo_playback_hold(hold);
         if (hold_prev && !hold) demo_playback_touch();   // 对话/全屏页结束:2 分钟计时重起
         hold_prev = hold;
-        // 假流式(爵爷 2026-11-24 令「停末页」):播报中每页停留 = 本页字数 × 0.175 s,
-        // 到点翻下一页并重贴卡区;翻到末页 card_more() 为假,自然停住,下一轮由 msg_store 复位。
-        if (ds_state() == DS_PLAY && demo_playback_card_more()) {
+        msg_promote_agent_wait();              // ASR 原话满 2s 后放行已到回复文字
+        // 流式字幕 + 自动翻页兜底:agent 文本在屏且有下页即按页停留翻页;
+        // 不再以 TTS 仍在播为门槛,否则 transcript 在播完瞬间到达时永远停在第一页。
+        if (demo_stream_ui_state() == 5 && demo_playback_card_more()) {
             int64_t nw = esp_timer_get_time();
             if (s_card_due_us == 0) {
                 int hanzi = demo_playback_card_adv() / 3;          // UTF-8 汉字 3 字节
@@ -475,7 +572,7 @@ static void stream_task(void *arg) {
                 demo_playback_bubble_refresh();
                 bsp_btn_ev_t unused = BSP_BTN_CLICK; (void)unused;
             }
-        } else if (ds_state() != DS_PLAY) {
+        } else if (demo_stream_ui_state() != 5) {
             s_card_due_us = 0;
         }
         demo_playback_tick();
@@ -491,7 +588,8 @@ static void stream_task(void *arg) {
             ds_turn_abort();
             st_prev = DS_IDLE; st_since = now;
         }
-        if (now - last_ui > 300000) { last_ui = now; ui_refresh_status(); }
+        // 推流抢占期间不停刷 LVGL 状态:重绘会把推流条带盖掉(爵爷 2026-11-29 令:推流时板载逻辑须真停)
+        if (!stream_video_active() && now - last_ui > 300000) { last_ui = now; ui_refresh_status(); }
         // WiFi 断链重试守卫(2026-11-27 断网案):on_wifi_disc 单次 esp_wifi_connect 返回码被忽略,
         // AP 一时不可达即永久沉默断网——板活键通但云端全死,用户所见「按 OK 无效果」。
         // 守卫:脱网每 5s 重试一次,指数退让封顶 60s,日志留痕。
@@ -504,17 +602,6 @@ static void stream_task(void *arg) {
             next_wifi_retry = now + (int64_t)backoff_s * 1000000;
         }
         if (s_wifi_ok) backoff_s = 5;
-        // qwen 会话自动重开(2026-11-27):死于断链/拥塞的会话,wifi 回稳后 3s 再起,
-        // 勿让爵爷手动重连。限频 8s 一次防连击;无双击关意图(qw_busy 为假时才开)。
-        static int64_t next_qw_reopen;
-        if (s_wifi_ok && now >= next_qw_reopen && !qw_busy()) {
-            extern bool qw_want_reopen(void);
-            if (qw_want_reopen()) {
-                next_qw_reopen = now + 8000000;
-                ESP_LOGI("stream", "qwen 自动重开");
-                qw_open();
-            }
-        }
         static int64_t last_hb;
         if (now - last_hb > 5000000) {               // 心跳:锁可用性/状态(诊「键无反应」)
             last_hb = now;
@@ -533,6 +620,8 @@ static void stream_task(void *arg) {
 }
 
 void demo_stream_enter(void) {
+    ds_hist_init();                         // 会话史不依赖 DeepSeek key,进页前一次性绑定/扫描
+    g_lcd_flush_skip = true;                // 本页默认由立绘直写占屏
     // 裸屏:Stream 页脱离 LVGL 重绘——LVGL 每次 flush 会盖掉 draw_bitmap 直写帧。
     s_scr = lv_obj_create(NULL);
     lv_obj_remove_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);
@@ -668,8 +757,12 @@ static void audio_task(void *arg) {
         }
         if (qw_on) {
             // ── Qwen realtime 通路(2026-11-25):mic 常读保 RX 队列不溢,帧交 qwen(门控在内) ──
-            if (bsp_audio_read(mic, AUDIO_CHUNK * 2) == ESP_OK)
-                qw_audio_tick(mic, AUDIO_CHUNK * 2, cur_sr);
+            bool got_mic = bsp_audio_read(mic, AUDIO_CHUNK * 2) == ESP_OK;
+            qw_audio_tick(got_mic ? mic : NULL, got_mic ? AUDIO_CHUNK * 2 : 0, cur_sr);
+            if (qw_play_muted()) {
+                s_ds_tail = 0;
+                s_mouth_fi = 0;
+            }
             // 下行:qw_play_drain 出 16k PCM,走与 DS 同一行缓冲/整块写/嘴型链
             size_t n = qw_play_drain(s_ds_line + s_ds_tail, sizeof(s_ds_line) - s_ds_tail);
             s_play_bytes += (uint32_t)n;
@@ -680,13 +773,15 @@ static void audio_task(void *arg) {
                 for (size_t i = 0; i < ns; i++) acc += (int32_t)pcm[i] * pcm[i];
                 uint32_t av = ns ? (uint32_t)(acc / (int32_t)ns) : 0;
                 uint8_t want = (av < 90000u) ? 0 :
-                               (av < 2250000u) ? 1 :
-                               (av < 16000000u) ? 2 : 3;
+                               (av < 2250000u) ? 1 : 2;   // 无大开档(爵爷 11-27):高档=中开
                 if (want > s_mouth_fi) s_mouth_fi = want;
                 else if (s_mouth_fi > 0) s_mouth_fi--;
             }
             s_ds_tail += n;
-            if (s_ds_tail >= AUDIO_BLK) {
+            if (qw_play_muted()) {
+                s_ds_tail = 0;
+                s_mouth_fi = 0;
+            } else if (s_ds_tail >= AUDIO_BLK) {
                 size_t w = s_ds_tail - (s_ds_tail % AUDIO_BLK);
                 if (bsp_audio_write(s_ds_line, w) != ESP_OK)
                     ESP_LOGW("stream", "audio write fail %u B", (unsigned)w);
@@ -707,8 +802,7 @@ static void audio_task(void *arg) {
                 // 均值能量比阈值:省一次开方(av = acc/ns, 阈值取平方)
                 uint32_t av = ns ? (uint32_t)(acc / (int32_t)ns) : 0;
                 uint8_t want = (av < 90000u) ? 0 :          // <300 rms
-                               (av < 2250000u) ? 1 :        // <1500 rms
-                               (av < 16000000u) ? 2 : 3;    // <4000 rms
+                               (av < 2250000u) ? 1 : 2;     // <1500/更高:中开封顶(爵爷 11-27 去大开)
                 if (want > s_mouth_fi) s_mouth_fi = want;   // 张口立即
                 else if (s_mouth_fi > 0) s_mouth_fi--;      // 收口每 20ms 退一档,免抖
             }
@@ -752,6 +846,7 @@ void demo_stream_exit(void) {
     qw_close();                         // qwen 会话在途同收(2026-11-25)
     audio_stop();                       // 音频常开,退出页时停
     vTaskDelay(pdMS_TO_TICKS(100));   // 等 stream_task 退出
+    g_lcd_flush_skip = false;               // 离开直写页:LVGL 恢复 ownership(须在退页复位后再清)
     if (s_scr) { lv_obj_delete(s_scr); s_scr = NULL; }
 }
 
@@ -777,11 +872,12 @@ static lv_obj_t *s_page_lab;             // 正文标签
 static char *s_page_doc;                 // 会话史文本(进页入堆,退页释放)
 static int s_page_lines;
 
-static void ds_page_build(void) {
+static void ds_page_build(const char *doc) {
     extern const lv_font_t yumenBold17;
     s_page_scr = lv_obj_create(NULL);
     lv_obj_remove_flag(s_page_scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(s_page_scr, lv_color_hex(0x16100D), 0);   // 护木墙板深褐:容器已透明,底色须落在屏上
+    lv_obj_set_style_bg_opa(s_page_scr, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(s_page_scr, 0, 0);
     // 竖板缝(规范第 7 节):缝画在屏幕层,容器底透明,故缝在文字之下、不随内容滚动
     for (int x = 14; x < 236; x += 34) {
@@ -815,43 +911,50 @@ static void ds_page_build(void) {
     lv_obj_set_style_text_line_space(s_page_lab, -15, 0);         // 17px 字模 line_height 33,压到 18
     lv_label_set_long_mode(s_page_lab, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_page_lab, 214);                           // 12 字/行(214÷17=12.58)
-    lv_label_set_text(s_page_lab, s_page_doc ? s_page_doc : "");
-    lv_obj_scroll_to_y(cont, 0, LV_ANIM_OFF);
+    lv_label_set_text_static(s_page_lab, doc);
+    lv_obj_update_layout(cont);
+    lv_obj_scroll_to_y(cont, lv_obj_get_scroll_bottom(cont), LV_ANIM_OFF);   // 初始落到最新末行;UP 仍向旧,DOWN 仍向新
     s_page_cont = cont;
 }
 
 static void ds_page_enter(void) {
     if (s_page_on) return;
     s_page_doc = malloc(6144);          // 2026-11-24:4KB 装不下 20 条满史(单条上限已扩到 1KB)
-    if (!s_page_doc || ds_hist_doc(s_page_doc, 6144) < 0) {
-        ESP_LOGW("stream", "page doc fail"); free(s_page_doc); s_page_doc = NULL; return;
+    const char *doc;
+    if (!s_page_doc) {
+        doc = "文字页内存不足";
+    } else {
+        int dn = ds_hist_doc(s_page_doc, 6144);
+        doc = (dn == -2) ? "文字页内存不足"
+              : (dn >= 0 && s_page_doc[0]) ? s_page_doc : "会话还没有内容。";
     }
     s_page_lines = 1;
-    for (const char *p = s_page_doc; *p; p++) if (*p == '\n') s_page_lines++;
+    for (const char *p = doc; *p; p++) if (*p == '\n') s_page_lines++;
     if (!bsp_lvgl_lock(500)) {                   // 2026-11-24:此处原为静默返回,今晚一桩
         ESP_LOGW("stream", "page enter: lvgl lock timeout, drop");   // 「按了没反应」被它藏了一整轮
         free(s_page_doc); s_page_doc = NULL; return; }
-    g_lcd_flush_skip = false;              // 先放行刷屏,免加载前的失效区被丢(残页)
     s_page_prev = lv_screen_active();
-    s_page_on = true;
-    demo_playback_page(true);        // 停立绘让纸(爵爷裁①)
-    ds_page_build();
+    demo_playback_page(true);        // 停立绘让纸;同一 LVGL 锁内交出 flush ownership
+    ds_page_build(doc);
     lv_screen_load(s_page_scr);
     lv_obj_invalidate(s_page_scr);    // 强制全屏重画
+    s_page_on = true;
     bsp_lvgl_unlock();
     ESP_LOGI("stream", "page enter lines=%d", s_page_lines);
 }
 
 static void ds_page_exit(void) {
     if (!s_page_on) return;
-    s_page_on = false;
-    if (bsp_lvgl_lock(500)) {
-        if (s_page_scr) { lv_obj_delete(s_page_scr); s_page_scr = NULL; s_page_cont = NULL; }
-        lv_screen_load(s_page_prev ? s_page_prev : lv_screen_active());
-        g_lcd_flush_skip = true;     // 回播片:LVGL 勿刷
-        bsp_lvgl_unlock();
+    if (!bsp_lvgl_lock(500)) {
+        ESP_LOGW("stream", "page exit: lvgl lock timeout");
+        return;
     }
-    demo_playback_page(false);       // 退页:底图重贴、续播
+    if (s_page_prev) lv_screen_load(s_page_prev);   // 先切走,再删旧 active screen
+    if (s_page_scr) lv_obj_delete(s_page_scr);
+    s_page_scr = NULL; s_page_cont = NULL; s_page_lab = NULL; s_page_prev = NULL;
+    demo_playback_page(false);       // 退页:底图重贴、续播;同一锁内收回直写 ownership
+    bsp_lvgl_unlock();
+    s_page_on = false;
     demo_playback_restore();         // 立即整屏重贴,免残页留在屏上
     free(s_page_doc); s_page_doc = NULL;
 }
@@ -865,6 +968,32 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
     demo_playback_touch();
     ESP_LOGI("stream", "key btn=%d ev=%d sel=%d ds=%d",
              (int)btn, (int)ev, s_icon_sel, (int)ds_state());
+
+    // ── 全局长按 OK:先退掉当前页面,再直接起录(爵爷 2026-11-29 令)──
+    if (btn == BSP_BTN_OK && ev == BSP_BTN_LONG) {
+        if (prov_active()) prov_exit();
+        else if (s_page_on) ds_page_exit();
+        else if (stream_video_active()) { stream_video_exit(); demo_playback_restore(); }
+        s_icon_sel = UI_FOC_CARD;
+        // 起录前先让出内存:推流缓冲 ~18KB,不退它必撞堆护栏(27/49KB)
+        if (stream_video_active()) { stream_video_exit(); demo_playback_restore(); }
+        int free_before = (int)heap_caps_get_free_size(MALLOC_CAP_8BIT);
+        bool rec = false;
+        if (qw_ready() || qw_busy()) {
+            if (!qw_busy() && ds_state() == DS_IDLE) qw_open();
+            if (qw_state() == QW_CONNECTING || qw_state() == QW_ACTIVE) { qw_hold(true); rec = true; }
+        } else {
+            if (ds_state() == DS_PLAY) { ds_turn_abort(); s_asr_got = false; }
+            else if (ds_state() == DS_IDLE) s_asr_got = false;
+            ds_turn_start();
+            rec = (ds_state() == DS_REC);       // 起录失败(堆不足)时不得锁键,否则短按全被吞
+        }
+        s_mic_held = rec; s_icon_pressed = rec;
+        ui_refresh_status();
+        ESP_LOGI("stream", "global long-OK rec=%d free=%d", (int)rec, free_before);
+        if (!rec) demo_stream_ds_notify(0, "内存不足,先退出推流再长按");
+        return;
+    }
 
     if (prov_active()) {                    // 配网页在身:OK 单击退回,余键不理
         if (btn == BSP_BTN_OK && ev == BSP_BTN_CLICK) prov_exit();
@@ -880,6 +1009,10 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
         else if (btn == BSP_BTN_OK && ev == BSP_BTN_CLICK) ds_page_exit();   // 只认 CLICK:PRESS 退了,同次 CLICK 会重进
         return;
     }
+    if (stream_video_active()) {            // 推流抢占中:不可手动退出,所有按键不理
+                                            // (唯 PC server 断开/切PC显示才退;OK长按留给后续ASR mic)
+        return;
+    }
     if (ev == BSP_BTN_LONG) return;         // 长按无功能(爵爷 2026-11-23:mic 无挂断,非 realtime)
     if (s_mic_held) {                       // 按住说话期间:只认 mic 松手,余键不理(爵爷令)
         if (btn == BSP_BTN_OK && ev == BSP_BTN_RELEASE) {
@@ -888,6 +1021,7 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
         }
         return;
     }
+    if ((btn == BSP_BTN_UP || btn == BSP_BTN_DOWN) && ev == BSP_BTN_CLICK && qw_ptt_busy()) return;
     if (btn == BSP_BTN_UP   && ev == BSP_BTN_CLICK) { s_icon_sel = (s_icon_sel + 4) % 5; return; }  // 5 项轮转:音量±/mic/chevron/齿轮
     if (btn == BSP_BTN_DOWN && ev == BSP_BTN_CLICK) { s_icon_sel = (s_icon_sel + 1) % 5; return; }
     if (btn != BSP_BTN_OK) return;
@@ -898,25 +1032,24 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
     case UI_FOC_VOLP:                       // ②音量+:OK 单击 +10
         if (ev == BSP_BTN_CLICK) { s_volume = (s_volume >= 100) ? 100 : s_volume + 10; bsp_audio_set_volume((uint8_t)s_volume); }
         break;
-    case UI_FOC_CARD:                       // ③台词卡/Mic:qwen 会话优先 toggle;无 qwen 配置走 DS 按住说话
-        // 2026-11-27 点按按住串根修(爵爷三报):手势彻底分家,不再有「按得时长不同结果相反」——
-        //   点按=只在没会话时开会话;会话中点按什么也不干(顺带打断播报是副作用,见 qw_hold 弃发逻辑)。
-        //   双击=关会话(唯一关法)。按住(≥300ms)=录音,松开提交;不足 300ms 的残音弃发不成轮。
-        // 旧病:点按既开又关——按住过连接期被吞、随即 CLICK 又把关了;双击更在 180ms 内连关两次,
-        // 「连接中/已关」快闪即此。iot_button 语义:单击事件本身就延迟 180ms 等双击窗,天然合用。
+    case UI_FOC_CARD:                       // ③台词卡/Mic:qwen 按压开连/按住说话;无 qwen 配置走 DS
         if (qw_ready() || qw_busy()) {
-            if (ev == BSP_BTN_CLICK) {
+            if (ev == BSP_BTN_PRESS) {
                 if (!qw_busy()) {
                     if (ds_state() == DS_IDLE) qw_open();   // DS 在轮次中则不理(互斥)
                     else demo_stream_ds_notify(0, "DeepSeek轮次中,稍等");
                 }
-                // 会话中(含连接中)点按=无效手势,什么不做——勿再 toggle 关闭
+                const qw_state_t qs = qw_state();
+                if (qs == QW_CONNECTING || qs == QW_ACTIVE) {
+                    qw_hold(true);
+                    s_icon_pressed = true;
+                } else if (qs == QW_CLOSING && s_msg_from != 2) {
+                    demo_stream_ds_notify(3, "连接关闭中，请重试");
+                }
+            } else if (ev == BSP_BTN_RELEASE) {
+                qw_hold(false);
+                s_icon_pressed = false;
             }
-            else if (ev == BSP_BTN_DOUBLE) {
-                if (qw_busy()) qw_close();   // 双击关会话(唯一关法)
-            }
-            else if (qw_busy() && ev == BSP_BTN_PRESS)   { qw_hold(true);  s_icon_pressed = true; }
-            else if (qw_busy() && ev == BSP_BTN_RELEASE) { qw_hold(false); s_icon_pressed = false; }
             break;
         }
         if (ev == BSP_BTN_PRESS) {

@@ -50,6 +50,7 @@ int  demo_stream_ui_state(void);             // 卡六态:0待机 1录音 2识�
 int  demo_stream_ui_tone(void);              // 文字色档:0象牙白 1暖金 2红(错) 3冰青 4琥珀 5珊瑚
 int  demo_stream_ui_secs(void);              // 当前状态已持续秒数(卡上「识别中 3s」用)
 bool demo_stream_ui_text(char *buf, size_t cap);  // 卡上文字(居中态给固定串,正文态给最新一句)
+const char *demo_stream_ui_text_ref(void);        // 同上只读指针版:正文态直取 s_msg 静态 1024,状态态内部小静态
 int  demo_stream_rec_secs(void);             // 录音秒数(居中态拼 02s)
 int  demo_stream_ui_sig(void);               // 绘制签名:选中/按下/六态/秒数 任一变化即重贴
 int  demo_stream_volume(void);               // 当前音量百分比

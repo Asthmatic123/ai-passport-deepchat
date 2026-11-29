@@ -9,7 +9,7 @@
 
 static const char *TAG = "bsp_lvgl";
 
-#define BSP_LVGL_DRAW_BUFFER_LINES 40
+#define BSP_LVGL_DRAW_BUFFER_LINES 40   // 回 40 行:24 行播片偏卡,流畅优先
 
 static lv_display_t *s_disp;
 static bool s_port_initialized;

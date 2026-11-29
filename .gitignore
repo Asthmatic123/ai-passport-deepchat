@@ -11,3 +11,9 @@ managed_components/
 /.agents/skills/passport-build
 /.agents/skills/passport-device-test
 /.agents/skills/passport-debug
+
+# 本地改动备份与构建产物(掌门 2026-11-30)
+*.pre-*
+build-prod/
+build-test/
+tools/__pycache__/

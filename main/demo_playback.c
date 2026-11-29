@@ -6,6 +6,8 @@
 #include "qwen_rt.h"
 #include "bsp_display.h"
 #include "esp_timer.h"
+#include "esp_random.h"
+#include "esp_system.h"
 #include "esp_log.h"
 #include "esp_lcd_panel_ops.h"
 #include <string.h>
@@ -28,7 +30,7 @@ extern const unsigned char idle240_end[]   asm("_binary_idle240_bin_end");
 #define SRC_W 120                      // 8 片源帧 120x120(横纵各 2x 全行上屏)
 #define PB_FPS 20        // 爵爷新设计:目标 20fps,能更高则放开
 #define PB_POOL 4096                      // lv_tjpgd 同款工作区规格
-#define PB_SAVER_N 8                      // 屏保八片(容器 0..7)
+#define PB_SAVER_N 10                     // 屏保十片(容器 0..9;爵爷 11-27:去手指段加 1124 三段)
 #define PB_IDLE_MS 120000                 // 无操作 120s 回屏保
 #define PB_DIM_MS 20000                   // 爵爷 2026-11-25 令:待机闲 20s 降背光省电
 #define PB_DIM_PCT 25                     // 降后亮度百分比(LED 微亮仍可见)
@@ -169,7 +171,7 @@ static int64_t s_act_us;                         // 末次按键活动时刻
 static int64_t s_swallow_us;                     // 唤醒后吞键窗口(只针对唤醒那一次按键)
 static int     s_wake_btn = -1;                  // 触发唤醒的键;-1=无待吞
 static bool s_hold;                              // 真=暂停 120s 计时(对话/文字页中)
-static bool s_page;                              // 真=全屏文字页在身:立绘歇笔(爵爷 2026-11-23 裁①)
+static volatile bool s_page;                     // 真=全屏文字页在身:立绘歇笔(爵爷 2026-11-23 裁①)
 
 // tjpgd B,G,R → RGB565 → 屏大端
 static inline uint16_t pb565(const uint8_t *p) {
@@ -191,12 +193,12 @@ static int s_dup;                                // 1=原尺寸 1:1(240 档),2=�
 #define UI_CARD_H   72
 #define UI_TX       8
 #define UI_TW       197
-#define UI_LH       18          // 行盒 18(实际行距 17.6 见 UI_LH_T)
-#define UI_LINES    4
+#define UI_LINES    3
 #define UI_CELL     17
 #define UI_H1       16
-#define UI_LH_T     176         // 行距 17.6px 的十分之一表示
+#define UI_LH_T     210         // 行距 21px:不换字号,用底部余量换首行硬净空
 #define UI_H1_T     160         // 单行墨迹高 16.0px
+#define UI_BASE_ASC   13          // 17px 字模压行后的共用基线(沿用 2026-11-25 实机观感)
 // 规范第 2 节色值(RGB565 原生值);写入行缓冲(小端)前统一 sw()
 #define C_BAR_HL      0x49A4   // #4C3526 木沿受光
 #define C_BAR_EDGE    0x3943   // #3E2A1E 木沿主体
@@ -263,6 +265,27 @@ static void pb_top_row(int y, uint16_t *row) {
     int sel = demo_stream_icon_sel();
     bool pr = demo_stream_icon_pressed();
     pb_blit_icon(y, row, &PB_UI_BATTERY, 6, 5, C_ICON_BAT);
+    {   // 电池按电量填充(爵爷 2026-11-29);读数缓存 1s:I2C 每行读会拖垮播片
+        static int s_soc_cached = -1;
+        static int64_t s_soc_next_us;
+        if (esp_timer_get_time() >= s_soc_next_us) {
+            extern int bsp_battery_soc(void);
+            s_soc_cached = bsp_battery_soc();
+            s_soc_next_us = esp_timer_get_time() + 60000000;   // 60s 读一次(爵爷口径)
+        }
+        int soc = s_soc_cached;
+        if (soc >= 85) soc = 100;                     // 85% 以上按满格画
+        if (soc > 0) {
+            int ly2 = y - 5;                          // 图标内行
+            if (ly2 >= 3 && ly2 <= 8) {               // lucide 电芯内部行(内孔 y3..8)
+                int fill = (12 * soc) / 100;          // 内宽 12px(蒙版 x4..15),不盖外框/极耳
+                for (int i = 0; i < fill; i++) {
+                    int px = 6 + 4 + i;
+                    if (px < PB_W) row[px] = sw(C_ICON_BAT);
+                }
+            }
+        }
+    }
     pb_blit_icon(y, row, &PB_UI_SPEAKER, 197, 6, C_ICON_SPK);
     pb_blit_icon(y, row, &PB_UI_VOLM, 176, 6, (sel == 0) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_VOL);
     pb_blit_icon(y, row, &PB_UI_VOLP, 218, 6, (sel == 1) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_VOL);
@@ -270,8 +293,8 @@ static void pb_top_row(int y, uint16_t *row) {
     if (sel == 1) pb_focus_box(y, row, 217, 5, 16, 16);
 }
 
-// ── 台词卡文字:先折行成最多 4 行,再逐扫描行取墨迹(不建画布,省 14.9KB 堆) ──
-typedef struct { const char *p; int bytes; int w; } pb_line_t;
+// ── 台词卡文字:先折行成最多 3 行,再逐扫描行取墨迹(不建画布,省 14.9KB 堆) ──
+typedef struct { const char *p; int bytes; int w; int vtop; int vbottom; } pb_line_t;
 
 static int pb_utf8(const char *s, uint32_t *cp) {          // 返回码位字节数
     unsigned char c = (unsigned char)s[0];
@@ -289,27 +312,43 @@ static int pb_utf8(const char *s, uint32_t *cp) {          // 返回码位字节
     *cp = c; return 1;
 }
 
+static pb_line_t pb_line_make(const char *line_p, const char *p, int line_w, int vt, int vb) {
+    if (vt == 127) { vt = 0; vb = UI_H1 - 1; }       // 空行/全缺字:按标准行高占位
+    return (pb_line_t){ line_p, (int)(p - line_p), line_w, vt, vb };
+}
+
 static int pb_layout(const char *txt, int max_w, pb_line_t *out, int max_lines, int *adv) {
     extern const lv_font_t yumenBold17;
     const lv_font_t *ft = &yumenBold17;
     int n = 0, line_w = 0;
+    int vt = 127, vb = -128;                         // 本行实际墨迹相对行顶的上下界
     const char *p = txt, *line_p = txt;
     while (*p && n < max_lines) {
-        if (*p == '\n') { out[n++] = (pb_line_t){ line_p, (int)(p - line_p), line_w }; p++; line_p = p; line_w = 0; continue; }
+        if (*p == '\n') {
+            out[n++] = pb_line_make(line_p, p, line_w, vt, vb);
+            p++; line_p = p; line_w = 0; vt = 127; vb = -128;
+            continue;
+        }
         uint32_t cp = 0;
         int len = pb_utf8(p, &cp);
         lv_font_glyph_dsc_t g = {0};
-        int adv = 8;
-        if (lv_font_get_glyph_dsc(ft, &g, cp, 0) && !g.is_placeholder) adv = g.adv_w;   // LVGL9:adv_w 已是像素
-        if (line_w + adv > max_w && line_w > 0) {          // 折行:本行到此为止
-            out[n++] = (pb_line_t){ line_p, (int)(p - line_p), line_w };
+        bool ok = lv_font_get_glyph_dsc(ft, &g, cp, 0) && !g.is_placeholder;
+        int gadv = ok ? g.adv_w : 8;                 // LVGL9:adv_w 已是像素
+        if (line_w + gadv > max_w && line_w > 0) {   // 折行:本行到此为止,当前字留给下一行
+            out[n++] = pb_line_make(line_p, p, line_w, vt, vb);
             if (n >= max_lines) break;
-            line_p = p; line_w = 0;
+            line_p = p; line_w = 0; vt = 127; vb = -128;
             continue;
         }
-        line_w += adv; p += len;
+        if (ok) {
+            int gt = UI_BASE_ASC - (int)g.ofs_y - (int)g.box_h;
+            int gb = UI_BASE_ASC - (int)g.ofs_y - 1;
+            if (gt < vt) vt = gt;
+            if (gb > vb) vb = gb;
+        }
+        line_w += gadv; p += len;
     }
-    if (n < max_lines) out[n++] = (pb_line_t){ line_p, (int)(p - line_p), line_w };
+    if (n < max_lines) out[n++] = pb_line_make(line_p, p, line_w, vt, vb);
     if (adv) *adv = (int)(p - txt);                  // 本屏推进字节数,供翻页
     return n;
 }
@@ -333,7 +372,7 @@ static void pb_text_row(int y, uint16_t *row, const pb_line_t *ln, int n,
             if (lv_font_get_glyph_dsc(ft, &g, cp, 0) && !g.is_placeholder) {
                 // 基线对齐(2026-11-25):字形盒不再逐个居中——标点盒小会被悬半空,
                 // 显如大小不一。字模 ascent=line_height(33)−base_line(10)=23,全行共用基线。
-                int by = top + 13 - (int)g.ofs_y - (int)g.box_h;
+                int by = top + UI_BASE_ASC - (int)g.ofs_y - (int)g.box_h;
                 int gy = y - by;
                 if (gy >= 0 && gy < (int)g.box_h) {
                     const uint8_t *bm = (const uint8_t *)lv_font_get_glyph_static_bitmap(&g);
@@ -360,6 +399,64 @@ static void pb_text_row(int y, uint16_t *row, const pb_line_t *ln, int n,
     }
 }
 
+// 台词卡一次重贴的只读视图。原实现每根扫描线都重新复制/折行整句(80 次/帧),
+// 流式字幕刷新频繁时会白烧 CPU;现每次 pb_desk_blit 只排版一次,各行只取墨迹。
+// 2026-11-30 方案A:text 不再自持 1024 副本,改指针直取 demo_stream_ui_text_ref
+// (正文态=s_msg 本体,静态 1024);lines[].p 随之指入同一文本,
+// 有效期=本次 pb_desk_blit 内(prepare 与 row 同锁同 tick,文本异步变只致单帧花屏)。
+static struct {
+    bool valid;
+    const char *text;
+    pb_line_t lines[UI_LINES];
+    int n, x, top;
+    uint16_t color;
+} s_card_view;
+
+// 按本页真实字形墨迹动态垂直居中。17px 中文字形实际高度常见 16–19px,
+// 只看名义行高会把首行顶到卡框;vtop/vbottom 由 pb_layout 逐字统计。
+static int pb_card_text_top(const pb_line_t *ln, int n) {
+    const int pitch = UI_LH_T / 10;
+    const int inner_top = 3;                         // 避开 1px 内框与圆角
+    const int inner_bottom = UI_CARD_H - 4;          // 含底边前留白,69 以内
+    int minv = 999, maxv = -999;
+    for (int i = 0; i < n; i++) {
+        int base = i * pitch;
+        if (base + ln[i].vtop < minv) minv = base + ln[i].vtop;
+        if (base + ln[i].vbottom > maxv) maxv = base + ln[i].vbottom;
+    }
+    int content_h = maxv - minv + 1;
+    int avail_h = inner_bottom - inner_top + 1;
+    int visual_top = inner_top + (avail_h - content_h) / 2 + 2;   // 用户实证首行顶:中心下移 2px,底界仍由动态量算兜住
+    return UI_CARD_Y + visual_top - minv;
+}
+
+static void pb_card_prepare(void) {
+    s_card_view.valid = false;
+    const char *txt = demo_stream_ui_text_ref();
+    if (!txt[0]) return;
+    s_card_view.text = txt;
+    if (s_card_off > 0 && s_card_off >= (int)strlen(txt)) s_card_off = 0;   // 游标越界:回首页
+
+    uint16_t tcol = C_TXT_AGENT;
+    switch (demo_stream_ui_tone()) {
+    case 1: tcol = C_TXT_USER;  break;
+    case 2: tcol = C_ST_REC;    break;
+    case 3: tcol = C_ST_ASR;    break;
+    case 4: tcol = C_ST_THINK;  break;
+    case 5: tcol = C_ST_REC;    break;
+    default: break;
+    }
+    int n = pb_layout(txt + s_card_off, UI_CARD_W - 2 * UI_TX,
+                      s_card_view.lines, UI_LINES, &s_card_adv);
+    s_card_more = (txt[s_card_off + s_card_adv] != 0);
+    s_card_view.n = n;
+    s_card_view.color = tcol;
+    s_card_view.top = pb_card_text_top(s_card_view.lines, n);
+    s_card_view.x = (n > 1) ? UI_CARD_X + UI_TX
+                            : UI_CARD_X + (UI_CARD_W - s_card_view.lines[0].w) / 2;
+    s_card_view.valid = true;
+}
+
 // 台词卡:底 207×72 R3 + 1px 内框(未聚焦/聚焦/活跃三档) + 文字与内联图标
 static void pb_card_row(int y, uint16_t *row) {
     int ly = y - UI_CARD_Y;
@@ -378,29 +475,9 @@ static void pb_card_row(int y, uint16_t *row) {
         bool ring = (ly == 1 || ly == UI_CARD_H - 2 || x == 1 || x == UI_CARD_W - 2);
         row[px] = sw(ring ? frame : C_CARD_BG);
     }
-    static char t[1024];                                    // 原 256B(≈85 汉字)会砍长回复;静态免占任务栈
-    if (!demo_stream_ui_text(t, sizeof(t)) || !t[0]) return;
-    if (s_card_off > 0 && s_card_off >= (int)strlen(t)) s_card_off = 0;   // 游标越界:回首页,勿读 t 的旧尾巴
-    uint16_t tcol = C_TXT_AGENT;
-    switch (demo_stream_ui_tone()) {                       // 纯文字分色,卡上不再有图标(爵爷 2026-11-25)
-    case 1: tcol = C_TXT_USER;  break;                     // 主人原话暖金
-    case 2: tcol = C_ST_REC;    break;                     // 错误红
-    case 3: tcol = C_ST_ASR;    break;                     // 识别冰青
-    case 4: tcol = C_ST_THINK;  break;                     // 思考琥珀
-    case 5: tcol = C_ST_REC;    break;                     // 录音珊瑚
-    default: break;                                        // 待机/答话象牙白
-    }
-    pb_line_t ln[UI_LINES];
-    {
-        int n = pb_layout(t + s_card_off, UI_CARD_W - 2 * UI_TX, ln, UI_LINES, &s_card_adv);
-        s_card_more = (t[s_card_off + s_card_adv] != 0);
-        if (n > 1) {                                       // 多行正文:左对齐,占满卡宽
-            int top = UI_CARD_Y + (UI_CARD_H * 10 - ((n - 1) * UI_LH_T + UI_H1_T)) / 20;
-            pb_text_row(y, row, ln, n, UI_TX, top, 0, tcol);
-        } else {                                           // 单行:整句在卡内居中
-            int top = UI_CARD_Y + (UI_CARD_H - UI_H1) / 2;
-            pb_text_row(y, row, ln, 1, UI_CARD_X + (UI_CARD_W - ln[0].w) / 2, top, 0, tcol);
-        }
+    if (s_card_view.valid) {
+        pb_text_row(y, row, s_card_view.lines, s_card_view.n,
+                    s_card_view.x, s_card_view.top, 0, s_card_view.color);
     }
 }
 
@@ -479,8 +556,22 @@ static void pb_bl_fade(int from, int to) {
     bsp_display_backlight((uint8_t)to);
 }
 
-// 模式内片序:屏保 0..7 循环;待机恒第 8 片
-static int pb_next_clip(int r) { return (r + 1) % PB_SAVER_N; }
+// 模式内片序:屏保洗牌循环——0 号段恒打头,1..9 每轮 Fisher-Yates 重洗(爵爷 11-27 令:每次回屏保不同序);待机恒末片
+static uint8_t s_perm[PB_SAVER_N] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };  // 播放排列:s_perm[槽位]=片号
+static void pb_shuffle(void) {
+    s_perm[0] = 0;
+    for (int i = 1; i < PB_SAVER_N; i++) s_perm[i] = (uint8_t)i;
+    for (int i = PB_SAVER_N - 1; i > 1; i--) {
+        int j = 1 + (int)(esp_random() % (uint32_t)i);
+        uint8_t t = s_perm[i]; s_perm[i] = s_perm[j]; s_perm[j] = t;
+    }
+}
+static int pb_next_clip(int r) {
+    int slot = 0;
+    for (int i = 0; i < PB_SAVER_N; i++) if (s_perm[i] == r) { slot = i; break; }
+    if (++slot >= PB_SAVER_N) { pb_shuffle(); slot = 0; }   // 走完一轮:重洗回首(0 仍打头)
+    return s_perm[slot];
+}
 static void pb_goto_clip(int r) { s_rid = (uint8_t)r; s_frame = 0; s_ropen = 0; }
 
 // 爵爷令:任意键唤醒待机动态并重置 120s 计时
@@ -493,9 +584,18 @@ void demo_playback_touch(void) {
     }
 }
 void demo_playback_hold(bool on) { s_hold = on; }  // 对话/文字页期间停计时
-void demo_playback_page(bool on) {                // 全屏页进出:进停播、退重贴底图与桌面再续播
+void demo_playback_page(bool on) {                // 调用者持 LVGL 锁;页/直写 ownership 同锁切换
+    extern volatile bool g_lcd_flush_skip;
     s_page = on;
+    g_lcd_flush_skip = !on;
     if (!on) { s_base_again = s_mode; s_desk_done = false; s_next_us = esp_timer_get_time(); }
+}
+
+// 全屏页在身时,任何直写路径都不得拿锁后继续画;锁内复核闭住切换竞态。
+static bool pb_lock(uint32_t timeout) {
+    if (!bsp_lvgl_lock(timeout)) return false;
+    if (s_page) { bsp_lvgl_unlock(); return false; }
+    return true;
 }
 
 // 2026-11-24 修:原来是无差别的 900ms 时间窗,唤醒后 0.9 秒内按 mic 一律被吞,
@@ -596,7 +696,7 @@ static void pb_saver_hint(void) {
             int y = TY0 + r + i;
             if (y >= TY && y < TY + 18) {
                 static const char TXT[] = "任意键激活";            // 5 汉字×17=85px,x78 居中
-                pb_line_t ln = { TXT, (int)sizeof(TXT) - 1, 5 * 17 };
+                pb_line_t ln = { TXT, (int)sizeof(TXT) - 1, 5 * 17, 0, UI_H1 - 1 };
                 pb_text_row(y, row, &ln, 1, 78, TY, 0, C_TXT_AGENT);
             }
         }
@@ -606,6 +706,7 @@ static void pb_saver_hint(void) {
 }
 
 static void pb_desk_blit(void) {                       // 吧台区 y240..319:全部运行时生成,调用者持 LVGL 锁
+    pb_card_prepare();                                  // 本次 80 行共用同一份排版/文字视图
     for (int r = 0; r < 80; r += 32) {                 // 32+32+16 行
         int rows = (80 - r) < 32 ? (80 - r) : 32;
         uint16_t *buf = s_stripbuf[s_bb];              // 必用 s_bb:底图末条带仍在该缓冲在途,固定 0/1 会覆写它(y240 交界重叠之因)
@@ -617,7 +718,7 @@ static void pb_desk_blit(void) {                       // 吧台区 y240..319:�
 
 static void pb_repaint_static(void) {                    // 选中/状态变:重贴 240 底图与桌面(含 icon)
     if (!s_panel) return;
-    if (!bsp_lvgl_lock(200)) return;
+    if (!pb_lock(200)) return;
     pb_idle_base();
     pb_desk_blit();
     bsp_lvgl_unlock();
@@ -627,7 +728,7 @@ static void pb_repaint_static(void) {                    // 选中/状态变:重
 // 爵爷 2026-11-25:读秒只该改数字,整图每秒重刷白占算力、和声音抢核。
 static void pb_repaint_card(void) {
     if (!s_panel) return;
-    if (!bsp_lvgl_lock(200)) return;
+    if (!pb_lock(200)) return;
     pb_desk_blit();
     bsp_lvgl_unlock();
 }
@@ -636,22 +737,21 @@ void demo_playback_restore(void) { pb_repaint_static(); }   // 退页即时整�
 
 bool demo_playback_tick(void) {
     int64_t now = esp_timer_get_time();
+    // 推流独占屏(2026-11-28 条带 zlib 案):旋转 swap_xy+直写整屏,
+    // playback 任何绘制都会按竖屏几何写错坐标撞 SPI——整体跳过。
+    extern bool stream_video_active(void);
+    if (stream_video_active()) return false;
     if (s_frame < 0) { s_frame = 0; s_next_us = now; }
     if (!s_panel) s_panel = bsp_display_panel();
     if (!s_panel) return false;
-    extern volatile bool g_lcd_flush_skip;
-    if (s_page) {                                // 全屏文字页在身:立绘歇笔,LVGL 照刷(页靠它画)
-        g_lcd_flush_skip = false;
-        return false;
-    }
-    g_lcd_flush_skip = true;                     // 播片占屏期间:LVGL 勿刷,免盖底图/直写帧
-    if (s_mode && !s_desk_done && bsp_lvgl_lock(50)) {    // 吧台区只在待机档;屏保由 pb_saver_hint 负责底部
+    if (s_page) return false;                    // ownership 只在 demo_playback_page() 同锁切换
+    if (s_mode && !s_desk_done && pb_lock(50)) {    // 吧台区只在待机档;屏保由 pb_saver_hint 负责底部
         pb_desk_blit();
         s_desk_done = true;
         bsp_lvgl_unlock();
     }
     // 出字:重贴吧台区(台词卡)。s_bub_force 由出字方置,防一次性 dirty 在拿不到锁时丢失。
-    if (s_desk_done && s_bub_force && bsp_lvgl_lock(50)) {
+    if (s_desk_done && s_bub_force && pb_lock(50)) {
         s_bub_force = false;
         pb_desk_blit();
         bsp_lvgl_unlock();
@@ -661,8 +761,8 @@ bool demo_playback_tick(void) {
         pb_bl_fade(100, 0);
         bool done = false;
         if (s_pending_mode) {                               // 进待机:底图 1:1 贴满,再逐帧写动带
-            if (bsp_lvgl_lock(200)) { s_mode = 1; pb_idle_base(); bsp_lvgl_unlock(); done = true; }
-        } else { s_mode = 0; pb_goto_clip(0); done = true; }
+            if (pb_lock(200)) { s_mode = 1; pb_idle_base(); bsp_lvgl_unlock(); done = true; }
+        } else { s_mode = 0; pb_shuffle(); pb_goto_clip(0); done = true; }
         if (done) { s_pending_mode = -1; s_frame = 0; s_fade_in = true; s_base_again = s_mode;
                     s_desk_done = false; }   // 底部文案随模式变(屏保「任意键激活」),须重贴一次
         else { bsp_display_backlight(100); return false; }   // 锁被占:抬亮,下轮再切,勿跳底图
@@ -692,24 +792,21 @@ bool demo_playback_tick(void) {
             if (sec_only) pb_repaint_card(); else pb_repaint_static();
         }
     }
-    // 2026-11-26 爵爷令「通话时先关掉播片试试」:Qwen 会话期冻结视频帧解码/SPI 推屏,
-    // 让出 CPU 与内存总线(flash 取指/SPI DMA 与 WiFi 同总线相争,疑为上行吞吐塌缩之源)。
-    // 冻结仅跳帧解码:台词卡刷新(s_bub_force 在上方先行+上方 sig 重贴)与节拍重置照常,
-    // s_next_us 随动故恢复时无跳帧;s_frame 不动,恢复后从冻结帧续播。
-    if (qw_busy()) return false;
+    // 2026-11-27 对照实验:稳定基线后恢复 Qwen 会话期播片。
+    // 若上行/TTS 退化,回退 pre-idle-anim-live 或 stable-accepted 存档。
 
     if (s_mode) {
         if (!pb_idle_locate()) return false;
         if (s_base_again) {                               // 次 tick 补贴底图:LVGL 因按键失效刷屏,会把首贴盖黑
             s_base_again = false;
-            if (bsp_lvgl_lock(200)) { pb_idle_base(); bsp_lvgl_unlock(); }
+            if (pb_lock(200)) { pb_idle_base(); bsp_lvgl_unlock(); }
         }
         if ((size_t)s_frame >= s_bd_n) s_frame = 0;
         uint32_t b0 = s_bd_tab[s_frame];
         uint32_t b1 = (s_frame + 1 < (int)s_bd_n) ? s_bd_tab[s_frame + 1]
                     : (uint32_t)(s_bd_s - (size_t)(s_bd_data - (idle240_start + s_bd_o)));
         if (b1 <= b0) return false;
-        if (!bsp_lvgl_lock(200)) return false;
+        if (!pb_lock(200)) return false;
         int64_t bd0 = esp_timer_get_time();
         pb_src_t bsrc = { s_bd_data + b0, s_bd_data + b1 };
         JDEC bjd; bool bok = false;
@@ -751,7 +848,7 @@ bool demo_playback_tick(void) {
     uint32_t o1 = (s_frame + 1 < (int)frames) ? *(const uint32_t *)(tab + 4 * (s_frame + 1))
                                               : (uint32_t)(cs - (size_t)(data - cb));
     if (o1 <= o0) return false;
-    if (!bsp_lvgl_lock(200)) return false;                // 解码+写屏同在 LVGL 锁内(与立绘直写同法)
+    if (!pb_lock(200)) return false;                // 解码+写屏同在 LVGL 锁内(与立绘直写同法)
     int64_t d0 = esp_timer_get_time();
     pb_src_t src = { data + o0, data + o1 };
     JDEC jd;
@@ -765,7 +862,7 @@ bool demo_playback_tick(void) {
     if (s_fade_in) { s_fade_in = false; pb_bl_fade(0, 100); s_dimmed = false; }   // 新片首帧已写完,再升亮(解败亦须抬亮,防卡黑)
     if (!ok) { ESP_LOGW("play", "f%d/%d fail", s_rid, s_frame); return false; }
     if (s_mode == 0 && !s_desk_done) {                    // 爵爷清单第 4 条:屏保首次画底部提示
-        if (bsp_lvgl_lock(50)) { pb_saver_hint(); s_desk_done = true; bsp_lvgl_unlock(); }
+        if (pb_lock(50)) { pb_saver_hint(); s_desk_done = true; bsp_lvgl_unlock(); }
     }
     if ((s_frame % 20) == 0)
         ESP_LOGI("play", "clip=%d frame=%d dec=%lldms", s_rid, s_frame, (esp_timer_get_time() - d0) / 1000);

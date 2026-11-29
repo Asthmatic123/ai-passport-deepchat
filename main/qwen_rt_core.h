@@ -6,6 +6,52 @@
 #include <stdint.h>
 #include <string.h>
 
+#define QW_PTT_RELEASE_US 250000
+#define QW_PTT_MIN_US 300000
+#define QW_IDLE_MS 180000u
+typedef struct { bool down; bool recording; bool released; int64_t started; int64_t released_at; } qw_ptt_t;
+typedef enum { QW_PTT_NONE, QW_PTT_CLEAR, QW_PTT_SUBMIT } qw_ptt_end_t;
+static inline qw_ptt_end_t qw_ptt_expire(qw_ptt_t *p, int64_t now) {
+    if (!p->released || now - p->released_at < QW_PTT_RELEASE_US) return QW_PTT_NONE;
+    const bool submit = p->released_at - p->started >= QW_PTT_MIN_US;
+    *p = (qw_ptt_t){0};
+    return submit ? QW_PTT_SUBMIT : QW_PTT_CLEAR;
+}
+static inline qw_ptt_end_t qw_ptt_key(qw_ptt_t *p, bool down, int64_t now) {
+    const qw_ptt_end_t end = qw_ptt_expire(p, now);
+    if (p->down == down) return end;
+    p->down = down;
+    if (down) p->released = false;
+    else if (p->recording) { p->released = true; p->released_at = now; }
+    return end;
+}
+static inline void qw_ptt_mic_ready(qw_ptt_t *p, int64_t now) {
+    if (p->down && !p->recording) { p->recording = true; p->started = now; }
+}
+static inline bool qw_idle_expired(uint32_t now_ms, uint32_t last_input_ms) {
+    return now_ms - last_input_ms >= QW_IDLE_MS;
+}
+
+static inline size_t qw_uplink_chunk_bytes(size_t queued, size_t frame_bytes, bool flush_tail) {
+    if (queued >= frame_bytes) return frame_bytes;
+    return flush_tail ? queued : 0;
+}
+
+// 追加 UTF-8 文本且不劈字:容量不足时退回到最后一个完整码点边界。
+// 返回追加后的总长度;dst 必须原本 NUL 结尾。
+static inline size_t qw_text_append(char *dst, size_t cap, const char *src) {
+    if (!dst || !cap || !src) return 0;
+    size_t cur = strlen(dst);
+    if (cur >= cap - 1) return cur;
+    size_t n = strlen(src);
+    size_t room = cap - 1 - cur;
+    if (n > room) n = room;
+    while (n && (((unsigned char)src[n]) & 0xC0) == 0x80) n--;
+    memcpy(dst + cur, src, n);
+    dst[cur + n] = 0;
+    return cur + n;
+}
+
 // ── base64(极小自写,省引组件) ──
 static const char QW_B64T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 static inline size_t qw_b64_enc(const uint8_t *in, size_t n, char *out) {

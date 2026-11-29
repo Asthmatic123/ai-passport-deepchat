@@ -30,7 +30,7 @@
 // 2026-11-24 真机铁证:复杂对话必触发 server_tool_calls,该块在 content 之前,4KB 装不下,
 // 截断后 json_get_str 取不到 content,表现为「HTTP 200 但对话失败(200)」。加大到 8KB。
 #define DS_RESP_CAP   2048                  // ASR/chat 响应缓冲(web 工具的 server_tool_calls 块在前,content 在后,需大口)
-#define DS_READ_CAP   4096                  // multipart 上传 flash 读块(堆上临时)
+#define DS_READ_CAP   1024                  // multipart 上传 flash 读块(堆上临时)
 #define DS_PLAY_BUF   6144                  // TTS StreamBuffer(128ms@24k)
 #define DS_TEXT_CAP   1024                  // ASR/回复文本上限(超长截断)
 #define DS_TTS_CHUNK  1024                  // TTS 响应体读块(ds_task 栈上;1024 读回更频繁,抗下行空洞)
@@ -55,13 +55,17 @@ static size_t s_rec_max;                   // = min(MAX_REC_S*DS_SR*2, 分区大
 static StreamBufferHandle_t s_play;
 static char s_auth[128];                   // "Bearer <key>"(留足配网页 key)
 static bool s_inited;
+// 延时分段埋点(2026-11-28 爵爷批,调研末节第1条):仅打点不改逻辑。
+// t_rec_stop=松手录音毕;t_asr/t_chat/t_voice=识别完/对话完/首帧出声。
+static volatile int64_t s_lat_stop_us, s_lat_asr_us, s_lat_chat_us, s_lat_voice_us;
+static volatile bool s_lat_voiced_logged;
 
 // ── 会话历史(B 案,爵爷 2026-11-20 准):存 pcm 分区末 16KB,追加式日志;
 // 请求只带最近 DS_HIST_MAX_MSG 条(=10 轮一问一答)。满则整段重开。
 // shortcut: 不做环形压缩,region 满(~40+轮)整段重开;升级点=环形搬迁。
 #define DS_HIST_SIZE    0x4000
 #define DS_HIST_MAX_MSG 20                // 条数上限(短对话可多带)
-#define DS_HIST_TXT_MAX 512               // 单条入史截断:约 170 汉字(原 256B≈85 字,翻倍)
+#define DS_HIST_TXT_MAX 1024              // 单条入史截断:约 340 汉字(2026-11-30 单盒案:回复 dyn 上限 1024,入史无需更大)
 #define DS_DOC_COLS     24                // 全屏页折行宽度(半角单位):24 半角=12 全角汉字,与页宽 214/17px 对得上
 // 爵爷 2026-11-24 令:总量设闸,超过即丢最旧一轮(自适应),不死板固定轮数。
 // 2026-11-24 实测:cap 16KB 时 malloc 后仅余 40,408、maxblk 28,672,TLS 连不上
@@ -70,6 +74,9 @@ static bool s_inited;
 #define DS_CHAT_CAP     8192
 static volatile bool s_session;           // 会话中:答完自动续录,长按 OK 挂断
 static size_t s_hist_len;
+static SemaphoreHandle_t s_hist_mtx;       // 会话史扫描/读/写互斥(与录音状态锁分家)
+static bool s_hist_scanned;
+static bool s_hist_tail_dirty;
 
 extern void stream_set_paused(bool p);      // demo_stream.c:推流暂停开关
 extern bool demo_stream_ds_heap(bool release);   // demo_stream.c:DS 上云期堆腾挪(释/复 s_chunk)
@@ -80,13 +87,69 @@ extern void demo_stream_md_strip(const char *src, char *dst, size_t cap);   // �
 static void lock(void) { xSemaphoreTake(s_mtx, portMAX_DELAY); }
 static void unlock(void) { xSemaphoreGive(s_mtx); }
 
-static void session_hist_reset(void) {     // 会话起头:一次性擦 16KB,之后纯追加(零擦写)
-    if (!s_part) return;
+static void core_init_once(void) {
+    if (!s_mtx) s_mtx = xSemaphoreCreateMutex();
+    if (!s_hist_mtx) s_hist_mtx = xSemaphoreCreateMutex();
+    if (!s_part) {
+        s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                          ESP_PARTITION_SUBTYPE_ANY, "pcm");
+    }
+}
+static bool hist_lock(void) {
+    return s_hist_mtx && xSemaphoreTake(s_hist_mtx, pdMS_TO_TICKS(1000)) == pdTRUE;
+}
+static void hist_unlock(void) { xSemaphoreGive(s_hist_mtx); }
+static bool hist_ready(void) {
+    if (!s_part) {
+        s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                          ESP_PARTITION_SUBTYPE_ANY, "pcm");
+    }
+    return s_part && s_part->size > DS_HIST_SIZE;
+}
+static bool hist_scan(void) {
+    if (s_hist_scanned) return true;
+    if (!hist_ready()) return false;
+    size_t pos = 0;
+    while (pos + 3 <= DS_HIST_SIZE) {
+        uint8_t hdr[3];
+        if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + pos,
+                               hdr, 3) != ESP_OK) return false;   // 未扫描完:下次重试
+        const size_t len = hdr[0] | ((size_t)hdr[1] << 8);
+        const bool erased = hdr[0] == 0xFF && hdr[1] == 0xFF && hdr[2] == 0xFF;
+        const bool valid = len >= 1 && len <= DS_HIST_TXT_MAX && hdr[2] <= 1 &&
+                           pos + 3 + len <= DS_HIST_SIZE;
+        if (!valid) {
+            if (!erased) s_hist_tail_dirty = true;
+            break;                                             //  erased=日志尾;脏尾留到真实写入再轮转
+        }
+        pos += 3 + len;
+    }
+    s_hist_len = pos;
+    s_hist_scanned = true;
+    return true;
+}
+void ds_hist_init(void) {
+    core_init_once();
+    if (!hist_lock()) return;
+    hist_scan();
+    hist_unlock();
+}
+
+static bool session_hist_reset_locked(void) {
+    if (!hist_ready()) return false;
     if (esp_partition_erase_range(s_part, s_part->size - DS_HIST_SIZE,
                                   DS_HIST_SIZE) != ESP_OK) {
         ESP_LOGW(TAG, "hist erase fail");
+        return false;
     }
     s_hist_len = 0;
+    s_hist_tail_dirty = false;
+    return true;
+}
+static void session_hist_reset(void) {     // 会话起头:一次性擦 16KB,之后纯追加(零擦写)
+    if (!hist_lock()) return;
+    (void)session_hist_reset_locked();
+    hist_unlock();
 }
 
 // qwen_rt.c 复用入史与人物(2026-11-25 qwen realtime 落地):外衣不变,心脏可换
@@ -96,9 +159,10 @@ void ds_hist_append(uint8_t role, const char *txt) { hist_append(role, txt); }
 const char *ds_persona_text(void) { return sys_load(); }
 
 static void hist_append(uint8_t role, const char *txt) {   // role: 0=爵爷 1=鱼鱼
-    static char clean[DS_TEXT_CAP + 64];  // static:免压 ds_task 栈。入史先剥 MD 标记,
-                                          // 全屏文字页直读此史,不剥则页上仍见 ** ~~ 之类
-    if (!s_part) return;
+    char clean[DS_HIST_TXT_MAX + 64];    // 栈 1088B(单盒案:TXT_MAX=1024):调用方 ds_task 10240 / qw_task 8192 均够
+                                          // 入史先剥 MD 标记,全屏文字页直读此史,不剥则页上仍见 ** ~~ 之类
+    if (!txt || !hist_lock()) return;
+    if (!hist_scan()) { hist_unlock(); return; }
     demo_stream_md_strip(txt, clean, sizeof(clean));
     txt = clean;
     size_t len = strlen(txt);
@@ -109,9 +173,13 @@ static void hist_append(uint8_t role, const char *txt) {   // role: 0=爵爷 1=�
         // 服务端报 `invalid unicode code point`(HTTP 400)。
         while (len > 0 && (((unsigned char)txt[len]) & 0xC0) == 0x80) len--;
     }
-    if (s_hist_len + 3 + len > DS_HIST_SIZE) {
-        ESP_LOGW(TAG, "hist full, 重开(约40+轮一次)");
-        session_hist_reset();
+    if (!len) { hist_unlock(); return; }                 // 空文本不占日志槽
+    if (s_hist_tail_dirty) ESP_LOGW(TAG, "hist dirty tail, rotate before append");
+    else if (s_hist_len + 3 + len > DS_HIST_SIZE) ESP_LOGW(TAG, "hist full, 重开(约40+轮一次)");
+    if ((s_hist_tail_dirty || s_hist_len + 3 + len > DS_HIST_SIZE) &&
+        !session_hist_reset_locked()) {
+        hist_unlock();
+        return;
     }
     uint8_t hdr[3] = { (uint8_t)(len & 0xFF), (uint8_t)(len >> 8), role };
     if (esp_partition_write(s_part, s_part->size - DS_HIST_SIZE + s_hist_len,
@@ -119,9 +187,12 @@ static void hist_append(uint8_t role, const char *txt) {   // role: 0=爵爷 1=�
         esp_partition_write(s_part, s_part->size - DS_HIST_SIZE + s_hist_len + 3,
                             txt, len) != ESP_OK) {
         ESP_LOGW(TAG, "hist write fail");
+        s_hist_tail_dirty = true;
+        hist_unlock();
         return;
     }
     s_hist_len += 3 + len;
+    hist_unlock();
 }
 
 // mine=本任务私产的播放缓冲(可为 NULL)。2026-11-24 天机指出:旧任务被强先后若靠全局
@@ -152,6 +223,16 @@ static void turn_end(const char *status, StreamBufferHandle_t mine) {
         demo_stream_ds_notify(3, status);    // 失败原因上台词卡且标红(2026-11-25):与答话一眼可分
     } else demo_stream_ds_notify(0, "");
     ESP_LOGI(TAG, "turn end free=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    // 延时埋点:单轮汇总。各段缺一即显 -1(打断/失败轮次安全跳过)
+    if (s_lat_stop_us) {
+        ESP_LOGI(TAG, "lat total=%lldms asr=%lld chat=%lld voice=%lld%s",
+                 (long long)((esp_timer_get_time() - s_lat_stop_us) / 1000),
+                 s_lat_asr_us ? (long long)((s_lat_asr_us - s_lat_stop_us) / 1000) : -1LL,
+                 (s_lat_chat_us && s_lat_asr_us) ? (long long)((s_lat_chat_us - s_lat_asr_us) / 1000) : -1LL,
+                 (s_lat_voice_us && s_lat_chat_us) ? (long long)((s_lat_voice_us - s_lat_chat_us) / 1000) : -1LL,
+                 status && *status ? " (fail)" : "");
+        s_lat_stop_us = 0;   // 轮毕清零,下轮重计
+    }
 }
 
 static void fail(const char *why, StreamBufferHandle_t mine) {
@@ -172,9 +253,7 @@ bool ds_ready(void) {
     }
     if (!s_inited) {
         s_inited = true;
-        s_mtx = xSemaphoreCreateMutex();
-        s_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
-                                          ESP_PARTITION_SUBTYPE_ANY, "pcm");
+        core_init_once();
         char nk[96] = "";
         int nklen = prov_get("dkey", nk, sizeof(nk));      // 配网页存的 key 优先
         const char *key = (nklen > 0) ? nk : CONFIG_DEEPSEEK_API_KEY;
@@ -223,7 +302,16 @@ bool ds_feed_mic(const int16_t *pcm, size_t bytes) {
 
 size_t ds_play_drain(uint8_t *dst, size_t cap) {
     if (s_state != DS_PLAY || !s_play) return 0;
-    return xStreamBufferReceive(s_play, dst, cap, 0);
+    size_t got = xStreamBufferReceive(s_play, dst, cap, 0);
+    // 延时埋点:板端首帧实际出声(消费端首取非空,随后即写 I2S)
+    if (got && s_lat_chat_us && !s_lat_voiced_logged) {
+        s_lat_voiced_logged = true;
+        s_lat_voice_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "lat seg_voice=%lldms first_voice+%lldms",
+                 (long long)((s_lat_voice_us - s_lat_chat_us) / 1000),
+                 s_lat_stop_us ? (long long)((s_lat_voice_us - s_lat_stop_us) / 1000) : -1LL);
+    }
+    return got;
 }
 
 
@@ -256,6 +344,9 @@ void ds_turn_start(void) {
     s_abort = false;
     s_state = DS_REC;
     unlock();
+    ESP_LOGI(TAG, "turn_start: free=%u maxblk=%u", 
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     stream_set_paused(true);                // 让 WiFi/CPU 给语音链路
     demo_stream_ds_notify(0, "按住说话,松手发送(长按挂断)");
     ESP_LOGI(TAG, "rec start free=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
@@ -270,60 +361,81 @@ bool ds_session_active(void) { return s_session; }
 int ds_hist_doc(char *buf, size_t cap) {
     if (!buf || cap < 64) return -1;
     buf[0] = 0;
-    if (!s_part || s_hist_len == 0) {
-        snprintf(buf, cap, "会话还没有内容。\n按住 OK 说话开始。");
-        return (int)strlen(buf);
-    }
+    bool copied = false;
     size_t off = 0;
-    size_t pos = 0;
-    while (pos + 3 <= s_hist_len && off < cap - 64) {
-        uint8_t hdr[3];
-        if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + pos,
-                               hdr, 3) != ESP_OK) break;
-        size_t rl = hdr[0] | ((size_t)hdr[1] << 8);
-        if (rl > DS_HIST_TXT_MAX || pos + 3 + rl > s_hist_len) break;
-        static char txt[DS_HIST_TXT_MAX + 1];      // static:1,025B,免压 ds_page_enter 所在任务栈
-        if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + pos + 3,
-                               txt, rl) != ESP_OK) break;
-        txt[rl] = 0;
-        // 爵爷 2026-11-23:页上勿写「爵/鱼」字样,改色标区分身份——主人 #FACC15 暖金,agent 象牙白(样式默认色)。
-        const bool in_color = !hdr[2];
-        const char *pre = in_color ? (off ? "\n#FACC15 " : "#FACC15 ") : (off ? "\n" : "");
-        int w = snprintf(buf + off, cap - off, "%s", pre);
-        if (w > 0) off += (size_t)w;
-        int width = 0;                       // 当前行宽(色标不占显示宽,故从 0 起账)
-        // 2026-11-24 修三处:①正文自带换行不归零宽账→每行都被提前截断;②色标跨行,LVGL 每行重置
-        // 状态会吞字,故每遇换行先闭合再重开;③正文 '#' 原先被当色标开关删掉,改全角输出。
-        for (size_t i = 0; i < rl && off + 12 < cap; ) {
-            unsigned char c = (unsigned char)txt[i];
-            size_t clen = (c < 0x80) ? 1 : (c < 0xE0) ? 2 : (c < 0xF0) ? 3 : 4;
-            if (clen > rl - i) clen = rl - i;             // 防劈开截断尾巴
-            if (clen == 1 && c == '\n') {                 // 换行:清宽账,色标本行闭合、次行重开
-                if (in_color) buf[off++] = '#';
-                buf[off++] = '\n';
-                if (in_color) { memcpy(buf + off, "#FACC15 ", 8); off += 8; }
-                i++; width = 0; continue;
+    char *txt = malloc(DS_HIST_TXT_MAX + 1);      // 方案A:瞬态堆替 static(2048 后静态代价过大),用完即 free
+    if (!txt) return -2;                          // 调用方映射「文字页内存不足」
+    if (hist_lock()) {
+        if (!s_hist_scanned) hist_scan();
+        if (hist_ready() && s_hist_len) {
+            size_t first = 0, pos = 0;
+            const size_t newest_budget = (cap - 64) * 3 / 4;
+            while (s_hist_len - first > newest_budget && pos + 3 <= s_hist_len) {
+                uint8_t hdr[3];
+                if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + pos,
+                                       hdr, 3) != ESP_OK) break;
+                const size_t rl = hdr[0] | ((size_t)hdr[1] << 8);
+                if (rl < 1 || rl > DS_HIST_TXT_MAX || pos + 3 + rl > s_hist_len) break;
+                pos += 3 + rl;
+                first = pos;
             }
-            if (clen == 1 && c == '#') {                   // 正文井号:换全角,不删
-                memcpy(buf + off, "\xEF\xBC\x83", 3); off += 3; i++; width += 2; continue;
+            pos = first;
+            while (pos + 3 <= s_hist_len && off < cap - 64) {
+                uint8_t hdr[3];
+                if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + pos,
+                                       hdr, 3) != ESP_OK) break;
+                size_t rl = hdr[0] | ((size_t)hdr[1] << 8);
+                if (rl < 1 || rl > DS_HIST_TXT_MAX || pos + 3 + rl > s_hist_len) break;
+                if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + pos + 3,
+                                       txt, rl) != ESP_OK) break;
+                txt[rl] = 0;
+                if (memchr(txt, '\0', rl) || memchr(txt, 0xff, rl)) {
+                    pos += 3 + rl;
+                    continue;
+                }
+                const bool in_color = !hdr[2];
+                const char *pre = in_color ? (off ? "\n#FACC15 " : "#FACC15 ") : (off ? "\n" : "");
+                int w = snprintf(buf + off, cap - off, "%s", pre);
+                if (w > 0) off += (size_t)w;
+                int width = 0;
+                for (size_t i = 0; i < rl && off + 16 < cap; ) {
+                    unsigned char c = (unsigned char)txt[i];
+                    size_t clen = (c < 0x80) ? 1 : (c < 0xE0) ? 2 : (c < 0xF0) ? 3 : 4;
+                    if (clen > rl - i) clen = rl - i;
+                    if (clen == 1 && c == '\n') {
+                        if (in_color) buf[off++] = '#';
+                        buf[off++] = '\n';
+                        if (in_color) { memcpy(buf + off, "#FACC15 ", 8); off += 8; }
+                        i++; width = 0; continue;
+                    }
+                    if (clen == 1 && c == '#') {
+                        memcpy(buf + off, "\xEF\xBC\x83", 3); off += 3; i++; width += 2; copied = true; continue;
+                    }
+                    int cw = (c < 0x80) ? 1 : 2;
+                    if (width + cw > DS_DOC_COLS) {
+                        if (in_color) buf[off++] = '#';
+                        buf[off++] = '\n';
+                        if (in_color) { memcpy(buf + off, "#FACC15 ", 8); off += 8; }
+                        width = 0;
+                    }
+                    memcpy(buf + off, txt + i, clen);
+                    off += clen; i += clen; width += cw;
+                    copied = true;
+                }
+                if (in_color && off + 2 < cap) buf[off++] = '#';
+                pos += 3 + rl;
             }
-            int cw = (c < 0x80) ? 1 : 2;                 // 粗粒度:全角按 2
-            if (width + cw > DS_DOC_COLS) {               // 满行:同样先闭合色标再重开
-                if (in_color) buf[off++] = '#';
-                buf[off++] = '\n';
-                if (in_color) { memcpy(buf + off, "#FACC15 ", 8); off += 8; }
-                width = 0;
-            }
-            memcpy(buf + off, txt + i, clen);
-            off += clen; i += clen; width += cw;
         }
-        if (in_color && off + 2 < cap) buf[off++] = '#';   // 条末闭合,其后回默认白
-        pos += 3 + rl;
+        hist_unlock();
     }
-    buf[off] = 0;
-    ESP_LOGI(TAG, "doc %uB %02x%02x%02x%02x%02x%02x", (unsigned)off,
-             (unsigned char)buf[0], (unsigned char)buf[1], (unsigned char)buf[2],
-             (unsigned char)buf[3], (unsigned char)buf[4], (unsigned char)buf[5]);
+    free(txt);
+    if (!copied) {
+        snprintf(buf, cap, "会话还没有内容。\n按住 OK 说话开始。");
+        off = strlen(buf);
+    } else {
+        buf[off] = 0;
+    }
+    ESP_LOGI(TAG, "doc %uB", (unsigned)off);       // 不打印私人会话内容
     return (int)off;
 }
 
@@ -732,7 +844,9 @@ static int ds_chat(esp_http_client_handle_t *ph, const char *user, char *resp) {
     if (o2 + 4 >= cap) { free(body); return -1; }
     body[o2++] = '"'; body[o2++] = '}'; body[o2] = 0;
     off = (int)o2;
-    if (s_part && s_hist_len > 0) {
+    const bool hist_locked = hist_lock();
+    if (hist_locked && !s_hist_scanned) hist_scan();
+    if (hist_locked && s_part && s_hist_len > 0) {
         // 走一遍日志,记每条偏移与长度(20 条上限)
         size_t ring[DS_HIST_MAX_MSG]; uint16_t rls[DS_HIST_MAX_MSG]; uint8_t rlr[DS_HIST_MAX_MSG]; int rc = 0;
         size_t pos = 0;
@@ -773,7 +887,7 @@ static int ds_chat(esp_http_client_handle_t *ph, const char *user, char *resp) {
             if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + rp,
                                    hdr, 3) != ESP_OK) break;
             size_t rl = hdr[0] | ((size_t)hdr[1] << 8);
-            static char htxt[DS_HIST_TXT_MAX + 1];            // static:免压 ds_task 10KB 栈
+            char htxt[DS_HIST_TXT_MAX + 1];               // 栈 1025B(单盒案):ds_task 10240 / stream_task 8192 均够
             if (esp_partition_read(s_part, s_part->size - DS_HIST_SIZE + rp + 3,
                                    htxt, rl) != ESP_OK) break;
             htxt[rl] = 0;
@@ -792,6 +906,7 @@ static int ds_chat(esp_http_client_handle_t *ph, const char *user, char *resp) {
         ESP_LOGI(TAG, "hist total=%d条 bring=%d条 limit=%uB off=%dB",
                  rc, end - start, (unsigned)limit, off);
     }
+    if (hist_locked) hist_unlock();
     {
         char escu[DS_TEXT_CAP * 2];
         json_escape(user, escu, sizeof(escu));
@@ -872,8 +987,12 @@ static void ds_task(void *arg) {
     }
     // 录音已毕(THINK):借推流/播片缓冲的堆跑 TLS(爵爷 2026-11-19 准:对话时暂停播片)
     demo_stream_ds_heap(true);
-    if (heap_caps_get_free_size(MALLOC_CAP_8BIT) < DS_HEAP_GUARD) {
-        fail("内存不足(堆)", my_play); goto out;
+    {   // 实测埋点:护栏判断到底卡在哪个值
+        unsigned f_ = (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT);
+        unsigned b_ = (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+        ESP_LOGI(TAG, "guard free=%u maxblk=%u need=%d %s", f_, b_, DS_HEAP_GUARD,
+                 f_ < DS_HEAP_GUARD ? "FAIL" : "PASS");
+        if (f_ < DS_HEAP_GUARD) { fail("内存不足(堆)", my_play); goto out; }
     }
     // ASR
     int code = ds_asr(&hc, resp, rd);
@@ -882,6 +1001,10 @@ static void ds_task(void *arg) {
         char m[48]; snprintf(m, sizeof(m), "识别失败(%d)", code);
         fail(m, my_play); goto out;
     }
+    // 延时埋点:识别完(seg_asr 终点)
+    s_lat_asr_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "lat seg_asr=%lldms",
+             s_lat_stop_us ? (long long)((s_lat_asr_us - s_lat_stop_us) / 1000) : -1LL);
     // ASR 完:归还画布(13.2KB)+释放上传块(4KB),原话此刻即上屏,勿等回复完(爵爷 2026-11-23)
     free(rd); rd = NULL;
     demo_stream_ds_heap(false);
@@ -891,8 +1014,6 @@ static void ds_task(void *arg) {
     if (!user[0]) { fail("没听清,再说一遍", my_play); goto out; }
     // 会话历史:首问开新会话(擦段),此后每轮入史
     if (!s_session) { session_hist_reset(); s_session = true; }
-    size_t hist_mark = s_hist_len;           // 失败回滚用:chat 不成则撤掉这条孤立 user
-    hist_append(0, user);
     // chat
     demo_stream_ds_heap(true);               // chat 也是 TLS:让渡画布(原话已在屏,THINK 期无重绘)
     // maxblk 比 free 更要紧,但门槛已随配置降低:2026-11-24 真机 maxblk 17,408/19,456/14,336
@@ -901,12 +1022,15 @@ static void ds_task(void *arg) {
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     code = ds_chat(&hc, user, resp);
+    // 延时埋点:对话完(seg_chat 终点)
+    s_lat_chat_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "lat seg_chat=%lldms",
+             s_lat_asr_us ? (long long)((s_lat_chat_us - s_lat_asr_us) / 1000) : -1LL);
     ESP_LOGI(TAG, "chat resp code=%d free=%u", code, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
-    if (s_abort) { s_hist_len = hist_mark; goto done; }
+    if (s_abort) goto done;
     demo_stream_ds_heap(false);              // 回包到手:画布回来,答话即上屏
     if (code != 200 || !resp[0]) {           // resp 现已是反转义后的正文,无须再取 content
         char m[48]; snprintf(m, sizeof(m), "对话失败(%d)", code);
-        s_hist_len = hist_mark;              // 成对写入:失败轮不入史
         fail(m, my_play); goto out;
     }
     // 2026-11-24 修:重写流式提取时漏了把正文搬进 reply(旧版这步是 json_get_str(...,"content",reply,...)),
@@ -919,6 +1043,7 @@ static void ds_task(void *arg) {
     memcpy(reply, resp, rl); reply[rl] = 0;
     demo_stream_ds_notify(2, reply);        // 鱼鱼答话上屏(白)
     demo_stream_ds_notify(0, "回答中…");
+    hist_append(0, user);
     hist_append(1, reply);
     // TTS 流播
     esp_http_client_handle_t th = NULL;
@@ -988,6 +1113,10 @@ void ds_turn_stop(void) {
     unlock();
     ESP_LOGI(TAG, "turn_stop rec_len=%u free=%u",
              (unsigned)s_rec_len, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    // 延时埋点:录音毕,开新一轮计时
+    s_lat_stop_us = esp_timer_get_time();
+    s_lat_asr_us = s_lat_chat_us = s_lat_voice_us = 0;
+    s_lat_voiced_logged = false;
     if (s_rec_len < DS_SR / 4) {            // <125ms 视为误触
         s_state = DS_IDLE;
         stream_set_paused(false);

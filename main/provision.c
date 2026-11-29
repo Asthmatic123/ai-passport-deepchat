@@ -15,7 +15,6 @@
 #include "bsp_display.h"
 #include "demo.h"
 #include "pb_qr.h"
-extern volatile bool g_lcd_flush_skip;   // bsp_display.c:播片占屏时抑制 LVGL flush
 
 static const char *TAG = "prov";
 #define PROV_SSID   "AI Passport"
@@ -24,6 +23,7 @@ static const char *TAG = "prov";
 static bool s_on;
 static httpd_handle_t s_srv;
 static lv_obj_t *s_scr;
+static lv_obj_t *s_prev_scr;
 static lv_obj_t *s_img[2];
 static lv_image_dsc_t s_dsc[2];
 static uint8_t *s_px[2];
@@ -67,14 +67,19 @@ static void prov_put(const char *key, const char *val) {
     nvs_close(h);
 }
 
-// 链路选择(2026-11-26 爵爷令:配网页选 DS/Qwen,重启后运行时互斥只 init 选中者):
-// 0=auto(默认,qwen 有 key 优先) 1=仅 ds 2=仅 qwen。键缺/未知按 auto。
+// 链路选择(2026-11-26:配网页选 DS/Qwen,重启后运行时互斥只 init 选中者):
+// 1=仅 ds(默认) 2=仅 qwen 0=auto(qwen 有 key 优先)。键缺/未知按 ds——2026-11-27 定:默认 DS。
+bool prov_stream_on(void) {
+    char v[8];
+    return prov_get("strm", v, sizeof(v)) > 0 && v[0] == '1';
+}
+
 int prov_linkmode(void) {
     char v[8] = "";
-    if (prov_get("linkmode", v, sizeof(v)) <= 0) return 0;
-    if (!strcmp(v, "ds"))   return 1;
+    if (prov_get("linkmode", v, sizeof(v)) <= 0) return 1;
     if (!strcmp(v, "qwen")) return 2;
-    return 0;
+    if (!strcmp(v, "auto")) return 0;
+    return 1;
 }
 
 // ── 表单解析(application/x-www-form-urlencoded) ──
@@ -136,33 +141,38 @@ static const char PAGE[] =
 "<span id=wstat style='color:#888;margin-left:8px'>仅 2.4GHz</span><br>"
 "<input name=ssid id=ssid style='width:95%' placeholder='Wi-Fi 名（可从上方选，也可手填）'><br><br>"
 "密码<br><input name=pass type=password style='width:95%'><br><br>"
-"DeepSeek Key<br><input name=key placeholder='sk-...' style='width:95%'>"
+"<label>语音链路（选谁开机只起谁，互不抢内存）</label>"
+"<select name=linkmode id=linkmode style='width:95%;padding:10px;"
+"background:#fff;color:#111;border:2px solid #111;border-radius:8px;font-weight:600'>"
+"<option value='ds'>DeepSeek（dp）按住说话</option>"
+"<option value='qwen'>Qwen（qw）实时语音</option>"
+"<option value='auto'>自动（有 Qwen key 优先，否则 DeepSeek）</option>"
+"</select>"
+"<script>document.getElementById('linkmode').value='@LINKMODE@';"
+"</script><br>"
+"DeepSeek Key<br><input name=key placeholder='sk-...' style='width:95%'><br>"
+"Qwen Key（可空，配了走实时语音）<br><input name=qkey placeholder='sk-...' style='width:95%'><br>"
 "<div style='background:#1b1b24;border-left:3px solid #FACC15;padding:10px 12px;border-radius:6px;"
 "margin:10px 0;font-size:15px;line-height:1.6'>"
 "<b style='color:#FACC15'>Key 只需填一次，之后开机自动使用。</b><br>还没有 Key？按下面五步来："
 "<ol style='padding-left:20px;margin:8px 0'>"
 "<li><b>切回家里的 WiFi，或打开手机流量。</b><br>"
-"<span style='color:#aaa'>连着 AI Passport 热点时没有外网，打不开 DeepSeek 网站。</span></li>"
-"<li><b>打开 <a href='https://platform.deepseek.com' target='_blank' rel='noopener' style='color:#FACC15'>"
-"platform.deepseek.com</a> 并登录。</b><br><span style='color:#aaa'>新标签打开，本页不会关。</span></li>"
+"<span style='color:#aaa'>连着 AI Passport 热点时没有外网，打不开下面两个网站。</span></li>"
+"<li><b>DeepSeek：打开 <a href='https://platform.deepseek.com' target='_blank' rel='noopener' style='color:#FACC15'>"
+"platform.deepseek.com</a>；Qwen：打开 <a href='https://www.qianwenai.com' target='_blank' rel='noopener' style='color:#FACC15'>"
+"千问云 qianwenai.com</a>。登录。</b><br><span style='color:#aaa'>新标签打开，本页不会关。</span></li>"
 "<li><b>进「API keys」页，点「创建」，复制新 Key。</b><br>"
 "<span style='color:#aaa'>形如 sk-... 的一长串，别复制错。</span></li>"
 "<li><b>切回 AI Passport 热点，重新扫码或重开 192.168.4.1 回到本页。</b><br>"
 "<span style='color:#aaa'>切走 WiFi 后本页会断开，属正常，重连即可。</span></li>"
-"<li><b>把 Key 粘贴到上面输入框。</b></li></ol></div><br>"
-"Qwen Key（可空，配了走实时语音）<br><input name=qkey placeholder='sk-...' style='width:95%'><br>"
-"<label>语音链路（选谁开机只起谁，互不抢内存）</label>"
-"<select name=linkmode style='width:95%;padding:10px'>"
-"<option value='qwen'>Qwen 实时语音</option>"
-"<option value='ds'>DeepSeek 按住说话</option>"
-"<option value='auto'>自动（Qwen 优先，无 key 退回 DeepSeek）</option>"
-"</select><br>"
+"<li><b>把 Key 粘贴到上面对应输入框。</b></li></ol></div><br>"
 "<label>人设提示词（留空=默认大肥鱼；改这里等于换角色）</label>"
 "@PERSONA@"
 "<p style='color:#888;margin:4px 0 12px'>上限约 340 字（1,023 字节），超长自动截断；"
 "想恢复出厂人设，清空后保存即可。</p>"
 "<button style='padding:10px 22px'>保存并重启</button></form>"
 "<p style='color:#888'>留空的项保持原值；人设留空=恢复默认</p>"
+
 "<script>"
 "function pickSsid(v){document.getElementById('ssid').value=v;}"
 "async function rescan(){var s=document.getElementById('wstat');s.textContent='搜索中…约2秒';"
@@ -177,14 +187,29 @@ static const char PAGE[] =
 "catch(e){s.textContent='扫描失败，可手填';}}"
 "</script></body>";
 
-// 页面里 @PERSONA@ 处动态填 textarea:有自定义人设显自定义,否则显默认全文(爵爷清单第 6 条)。
-// 用 chunk 三段发,不把整页塞进 snprintf——页面里 style 带 '%',格式化会吃参数。
+// 页面里 @PERSONA@ 处动态填 textarea:有自定义人设显自定义,否则显默认全文;
+// @LINKMODE@ 处回填上次保存的链路选择(首配/无存档时 ds 打头即默认)。
+// 用 chunk 分段发,不把整页塞进 snprintf——页面里 style 带 '%',格式化会吃参数。
+static void send_sub(httpd_req_t *r, const char *tpl, const char *mark,
+                     const char *subst, size_t subst_len) {
+    const char *m = strstr(tpl, mark);
+    if (!m) { httpd_resp_send_chunk(r, tpl, HTTPD_RESP_USE_STRLEN); return; }
+    httpd_resp_send_chunk(r, tpl, (size_t)(m - tpl));
+    httpd_resp_send_chunk(r, subst, subst_len);
+    httpd_resp_send_chunk(r, m + strlen(mark), HTTPD_RESP_USE_STRLEN);
+}
+
 static esp_err_t h_root(httpd_req_t *r) {
     extern const char *ds_default_persona(void);
     static const char MARK[] = "@PERSONA@";
+    static const char LMARK[] = "@LINKMODE@";
     httpd_resp_set_type(r, "text/html; charset=utf-8");
-    const char *m = strstr(PAGE, MARK);
-    if (!m || !s_body) return httpd_resp_send(r, PAGE, HTTPD_RESP_USE_STRLEN);
+    if (!s_body) return httpd_resp_send(r, PAGE, HTTPD_RESP_USE_STRLEN);
+    // ① linkmode 回填:NVS 无存档按 ds(与 prov_linkmode 默认一致)
+    char lm[8] = "ds";
+    if (prov_get("linkmode", lm, sizeof(lm)) <= 0) memcpy(lm, "ds", 3);
+    if (strcmp(lm, "qwen") && strcmp(lm, "auto")) memcpy(lm, "ds", 3);
+    // ② persona 转义填 textarea
     char per[1100];
     int n = prov_get("persona", per, sizeof(per));
     const char *src = (n > 0 && per[0]) ? per : ds_default_persona();
@@ -198,9 +223,26 @@ static esp_err_t h_root(httpd_req_t *r) {
         }
     }
     o += snprintf(s_body + o, P_BODY - o, "</textarea>");
-    httpd_resp_send_chunk(r, PAGE, (size_t)(m - PAGE));
-    httpd_resp_send_chunk(r, s_body, (size_t)o);
-    httpd_resp_send_chunk(r, m + strlen(MARK), HTTPD_RESP_USE_STRLEN);
+    // ③ 分段发送:@LINKMODE@ 在前 @PERSONA@ 在后,两段都处理
+    static const char SMARK[] = "@STRM@";
+    char sm[4] = "0";
+    { char v[8]; if (prov_get("strm", v, sizeof(v)) > 0 && v[0] == '1') sm[0] = '1'; }
+    const char *lm_pos = strstr(PAGE, LMARK);
+    if (!lm_pos) {
+        send_sub(r, PAGE, MARK, s_body, (size_t)o);
+    } else {
+        httpd_resp_send_chunk(r, PAGE, (size_t)(lm_pos - PAGE));
+        httpd_resp_send_chunk(r, lm, strlen(lm));
+        const char *after_lm = lm_pos + strlen(LMARK);
+        const char *sm_pos = strstr(after_lm, SMARK);
+        if (!sm_pos) {
+            send_sub(r, after_lm, MARK, s_body, (size_t)o);
+        } else {
+            httpd_resp_send_chunk(r, after_lm, (size_t)(sm_pos - after_lm));
+            httpd_resp_send_chunk(r, sm, strlen(sm));
+            send_sub(r, sm_pos + strlen(SMARK), MARK, s_body, (size_t)o);
+        }
+    }
     httpd_resp_send_chunk(r, NULL, 0);
     return ESP_OK;
 }
@@ -226,6 +268,8 @@ static esp_err_t h_save(httpd_req_t *r) {
         if (form_get(body, "pump", v, P_VAL) > 0) { prov_put("pump", v); ESP_LOGI(TAG, "pump=%s", v); }
         else { prov_del("pump"); ESP_LOGI(TAG, "pump cleared"); }
     }
+    // strm 不再由网页处理:入口已隐藏(2026-11-30),保留 NVS 原值,仅首次无键默认关。
+    { char sv[8]; if (prov_get("strm", sv, sizeof(sv)) <= 0) prov_put("strm", "0"); }
     if (form_get(body, "linkmode", v, P_VAL) > 0) {
         if (!strcmp(v,"ds") || !strcmp(v,"qwen") || !strcmp(v,"auto")) prov_put("linkmode", v);
     }
@@ -331,10 +375,27 @@ static void prov_screen(void) {
     static const struct { const uint8_t *m; int n; } qr[2] = {
         { QR_JOIN, QR_JOIN_N }, { QR_PAGE, QR_PAGE_N },
     };
-    static const int pos[2][2] = { { 70, 32 }, { 76, 176 } };   // x,y
+    static const int pos[2][2] = { { 87, 34 }, { 91, 178 } };   // x,y(2 倍码:居中)
+    // 两个码一次分配再切分:分两次 malloc 时第二个常因最大连续块不足而失败(只出一个码)
+    {
+        int w0 = qr[0].n * 2, w1 = qr[1].n * 2;
+        size_t need = (size_t)w0 * w0 * 2 + (size_t)w1 * w1 * 2;
+        uint8_t *blk = malloc(need);
+        if (blk) {
+            s_px[0] = blk;
+            s_px[1] = blk + (size_t)w0 * w0 * 2;
+            ESP_LOGI(TAG, "qr both %ux%u+%ux%u 一次分配 %uB ok free=%u maxblk=%u",
+                     w0, w0, w1, w1, (unsigned)need,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        } else {
+            ESP_LOGW(TAG, "qr 分配失败 need=%uB free=%u maxblk=%u", (unsigned)need,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        }
+    }
     for (int i = 0; i < 2; i++) {
-        int n = qr[i].n, sc = 3, w = n * sc, stride = (n + 7) / 8;
-        s_px[i] = malloc((size_t)w * w * 2);
+        int n = qr[i].n, sc = 2, w = n * sc, stride = (n + 7) / 8;   // 2 倍:两码共 15.4KB
         if (!s_px[i]) continue;
         qr_px(qr[i].m, n, stride, sc, (uint16_t *)s_px[i]);
         memset(&s_dsc[i], 0, sizeof(s_dsc[i]));
@@ -400,8 +461,8 @@ void prov_start(void) {
         } else ESP_LOGW(TAG, "httpd start fail");
     }
     if (bsp_lvgl_lock(500)) {
-        g_lcd_flush_skip = false;          // 先放行:否则加载前的失效区被丢,只刷出残条
-        demo_playback_page(true);          // 停立绘
+        s_prev_scr = lv_screen_active();
+        demo_playback_page(true);          // 停立绘,同锁放行 LVGL 刷屏
         prov_screen();
         lv_screen_load(s_scr);
         lv_obj_invalidate(s_scr);          // 强制全屏重画
@@ -417,12 +478,13 @@ void prov_exit(void) {
     s_ap_rec = NULL; s_ap_n = 0;
     if (s_srv) { httpd_stop(s_srv); s_srv = NULL; }
     if (bsp_lvgl_lock(500)) {
+        if (s_prev_scr) lv_screen_load(s_prev_scr);
+        s_prev_scr = NULL;
         if (s_scr) { lv_obj_delete(s_scr); s_scr = NULL; s_img[0] = s_img[1] = NULL; }
-        lv_screen_load(lv_screen_active());
+        demo_playback_page(false);
         bsp_lvgl_unlock();
     }
     free(s_px[0]); s_px[0] = NULL;
-    free(s_px[1]); s_px[1] = NULL;
-    demo_playback_page(false);
+    s_px[1] = NULL;
     demo_playback_restore();
 }
