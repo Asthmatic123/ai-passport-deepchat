@@ -16,8 +16,10 @@
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "apps/esp_sntp.h"
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #define DS_HOST       "api.deepseek.com"
 #define DS_URL_ASR    "https://" DS_HOST "/v1/tools/asr"
@@ -59,6 +61,50 @@ static bool s_inited;
 // t_rec_stop=松手录音毕;t_asr/t_chat/t_voice=识别完/对话完/首帧出声。
 static volatile int64_t s_lat_stop_us, s_lat_asr_us, s_lat_chat_us, s_lat_voice_us;
 static volatile bool s_lat_voiced_logged;
+
+// ── 定时新闻播报(2026-12-02 爵爷令):每 10 分钟一句,走 DeepSeek 网搜;
+// 勾选开关在 prov/news,默认关。按键近 60s 有活动或对话/录音在途即跳过本次不补。
+#define DS_NEWS_INTERVAL_US 600000000LL    // 10 分钟
+#define DS_NEWS_IDLE_US     60000000LL     // 按键静默门槛 60s
+static int64_t s_last_key_us;
+static volatile bool s_news_turn;          // 本轮 ds_task 走隐藏对话(免 ASR)
+// 2026-12-02 爵爷三令(幻觉根修):deepseek_web_search 不支持 tool_choice 强制
+// (api-docs:tool_choice 点名即 400,required 按 auto 处理),强制只能走 prompt 语义。
+// 实测泛搜回陈旧新闻(query 无日期锚),故 prompt 注入 SNTP 当日日期,要求"今天"出稿。
+static char s_news_prompt[512];
+static bool s_sntp_started;
+void ds_sntp_start(void) {                      // WiFi 通后调一次(on_got_ip)
+    if (s_sntp_started) return;
+    s_sntp_started = true;
+    setenv("TZ", "CST-8", 1); tzset();
+    esp_sntp_setservername(0, "pool.ntp.org");
+    esp_sntp_init();
+}
+const char *ds_news_prompt(void) {
+    time_t now = time(NULL);
+    struct tm t;
+    if (now > 1760000000 && localtime_r(&now, &t)) {   // 2025-10 以后才算同步过
+        snprintf(s_news_prompt, sizeof(s_news_prompt),
+            "今天是%d年%d月%d日。你必须先调用 web search 工具搜索\"%d月%d日 新闻\","
+            "再用不超过50字口语化一句话播报搜索结果第一条,"
+            "句中点明消息来源(如\"据新华社\"),必须是%d月%d日或前一日的新鲜事,"
+            "禁止凭记忆编造,禁止拿旧闻充数,禁止跳过搜索直接回答",
+            t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_mon + 1, t.tm_mday,
+            t.tm_mon + 1, t.tm_mday);
+    } else {
+        snprintf(s_news_prompt, sizeof(s_news_prompt),
+            "你必须先调用 web search 工具搜索今日最新新闻,再用不超过50字口语化一句话播报搜索结果第一条,"
+            "句中点明消息来源(如\"据新华社\"),必须是今天或昨天的新鲜事,"
+            "禁止凭记忆编造,禁止拿旧闻充数,禁止跳过搜索直接回答");
+    }
+    ESP_LOGI(TAG, "news prompt: %.96s", s_news_prompt);
+    return s_news_prompt;
+}
+void ds_news_activity(void) { s_last_key_us = esp_timer_get_time(); }
+bool ds_news_idle(void) {
+    return s_last_key_us == 0 ||
+           esp_timer_get_time() - s_last_key_us >= DS_NEWS_IDLE_US;
+}
 
 // ── 会话历史(B 案,爵爷 2026-11-20 准):存 pcm 分区末 16KB,追加式日志;
 // 请求只带最近 DS_HIST_MAX_MSG 条(=10 轮一问一答)。满则整段重开。
@@ -587,6 +633,23 @@ static int http_read_resp(esp_http_client_handle_t h, char *resp, size_t cap) {
     return code;
 }
 
+// 网搜取证扫描(2026-12-02 幻觉根修):流内字节级匹配 "queries"/"annotations",
+// 出现即记旗——证明本轮真调了搜索(不是凭记忆)。与正文提取同滚动窗口,零额外堆。
+static int s_ws_match_q, s_ws_match_a;          // 匹配进度
+static bool s_ws_hit_queries, s_ws_hit_annotations;
+static inline void ws_scan_reset(void) { s_ws_match_q = s_ws_match_a = 0; s_ws_hit_queries = s_ws_hit_annotations = false; }
+static inline void ws_scan_byte(unsigned char c) {
+    static const char P_Q[] = "queries", P_A[] = "annotations";
+    if (!s_ws_hit_queries) {
+        if (c == (unsigned char)P_Q[s_ws_match_q]) { if (++s_ws_match_q == 7) s_ws_hit_queries = true; }
+        else { s_ws_match_q = (c == 'q') ? 1 : 0; }
+    }
+    if (!s_ws_hit_annotations) {
+        if (c == (unsigned char)P_A[s_ws_match_a]) { if (++s_ws_match_a == 11) s_ws_hit_annotations = true; }
+        else { s_ws_match_a = (c == 'a') ? 1 : 0; }
+    }
+}
+
 // 边读边抽 "content" 的正文字节流提取(2026-11-24)。
 // 起因:联网搜索轮响应实测 27~49KB,`server_tool_calls`/摘要排在 content 之前,4KB、8KB 固定缓冲
 // 都只能追着加,且位置随内容浮动。本函数用 1KB 滚动窗口找 `"content":"`,找到后按 JSON 规则
@@ -604,11 +667,13 @@ static int http_read_content(esp_http_client_handle_t h, char *out, size_t cap) 
     int in = 0;                                   // 0=找 choices 1=找 content 2=取值
     if (cap == 0) return -1;
     bool eof = false;
+    ws_scan_reset();                              // 本轮取证清零(每 chat 调用一次)
     for (;;) {
         int n = esp_http_client_read(h, win + keep, (int)(sizeof(win) - keep));
         if (n <= 0) { eof = (n == 0); break; }
         if (s_abort) { http_abort(h); return -1; }   // 叫停即退(爵爷 11-25),连接同时关死
         size_t len = keep + (size_t)n, i = 0;
+        for (size_t s = 0; s < len; s++) ws_scan_byte((unsigned char)win[s]);   // 网搜取证扫描
         while (i < len) {
             if (in == 0) {
                 if (len - i < (size_t)KL_C) break;
@@ -821,7 +886,9 @@ static const char *sys_load(void) {
     return s_persona[0] ? s_persona : SYS_DEFAULT;
 }
 
-static int ds_chat(esp_http_client_handle_t *ph, const char *user, char *resp) {
+static int ds_chat(esp_http_client_handle_t *ph, const char *user, char *resp, bool news) {
+    // 新闻轮强制网搜=deep_search,推理吞 ~2700 tokens;800 会 finish_reason=length 且 content 空(实测)
+    int max_tok = news ? 4096 : 800;
     // 爵爷定案(2026-11-19):deepseek-flash + 声明 deepseek_web_search 为基础配置——
     // 服务端工具,搜索抓取全在 DeepSeek 服务器跑,板端零实现;答不了的问题它自己上网查。
     // 炼器自断(爵爷授权):固定人设——短口语答话,利 TTS 播报与玩具手感;系统提示恒定,KV 缓存命中率高。
@@ -918,8 +985,8 @@ static int ds_chat(esp_http_client_handle_t *ph, const char *user, char *resp) {
 #endif
         off += snprintf(body + off, cap - (size_t)off,
             ",{\"role\":\"user\",\"content\":\"%s\"}],"
-            "\"stream\":false,\"max_tokens\":800%s}",
-            escu, DS_TOOLS_JSON);
+            "\"stream\":false,\"max_tokens\":%d%s}",
+            escu, max_tok, DS_TOOLS_JSON);
     }
     // 2026-11-24:超时按搜索开关分档(见 DS_CHAT_TIMEOUT)。无搜索 30s:90s 太长,TLS 卡住时
     // ds_task 看不见 s_abort 也等不到超时,状态停在 THINK,ds_turn_abort 等 2s 白等,堆被 TLS 占着不还。
@@ -994,24 +1061,33 @@ static void ds_task(void *arg) {
                  f_ < DS_HEAP_GUARD ? "FAIL" : "PASS");
         if (f_ < DS_HEAP_GUARD) { fail("内存不足(堆)", my_play); goto out; }
     }
-    // ASR
-    int code = ds_asr(&hc, resp, rd);
-    if (s_abort) goto done;
-    if (code != 200 || !json_get_str(resp, "text", user, DS_TEXT_CAP)) {
-        char m[48]; snprintf(m, sizeof(m), "识别失败(%d)", code);
-        fail(m, my_play); goto out;
+    int code;
+    bool news_turn = s_news_turn;               // 本轮是否定时新闻(取旗即清,后段 TTS 收尾要用)
+    if (news_turn) {                            // 定时新闻隐藏轮:免 ASR,user=固定播报 prompt
+        s_news_turn = false;
+        strncpy(user, ds_news_prompt(), DS_TEXT_CAP - 1);
+        user[DS_TEXT_CAP - 1] = 0;
+        demo_stream_ds_notify(1, "📰 新闻播报");   // 上屏标注来源,与普通问答区分
+    } else {
+        // ASR
+        code = ds_asr(&hc, resp, rd);
+        if (s_abort) goto done;
+        if (code != 200 || !json_get_str(resp, "text", user, DS_TEXT_CAP)) {
+            char m[48]; snprintf(m, sizeof(m), "识别失败(%d)", code);
+            fail(m, my_play); goto out;
+        }
+        // 延时埋点:识别完(seg_asr 终点)
+        s_lat_asr_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "lat seg_asr=%lldms",
+                 s_lat_stop_us ? (long long)((s_lat_asr_us - s_lat_stop_us) / 1000) : -1LL);
+        // ASR 完:归还画布(13.2KB)+释放上传块(4KB),原话此刻即上屏,勿等回复完(爵爷 2026-11-23)
+        free(rd); rd = NULL;
+        demo_stream_ds_heap(false);
+        demo_stream_ds_notify(1, user);         // 爵爷原话上屏(灰)
+        demo_stream_ds_notify(0, "思考中…");
+        // 空识别不入史不请求:曾致下轮 chat 400 "all messages must have non-empty content"(串口档铁证)
+        if (!user[0]) { fail("没听清,再说一遍", my_play); goto out; }
     }
-    // 延时埋点:识别完(seg_asr 终点)
-    s_lat_asr_us = esp_timer_get_time();
-    ESP_LOGI(TAG, "lat seg_asr=%lldms",
-             s_lat_stop_us ? (long long)((s_lat_asr_us - s_lat_stop_us) / 1000) : -1LL);
-    // ASR 完:归还画布(13.2KB)+释放上传块(4KB),原话此刻即上屏,勿等回复完(爵爷 2026-11-23)
-    free(rd); rd = NULL;
-    demo_stream_ds_heap(false);
-    demo_stream_ds_notify(1, user);         // 爵爷原话上屏(灰)
-    demo_stream_ds_notify(0, "思考中…");
-    // 空识别不入史不请求:曾致下轮 chat 400 "all messages must have non-empty content"(串口档铁证)
-    if (!user[0]) { fail("没听清,再说一遍", my_play); goto out; }
     // 会话历史:首问开新会话(擦段),此后每轮入史
     if (!s_session) { session_hist_reset(); s_session = true; }
     // chat
@@ -1021,15 +1097,22 @@ static void ds_task(void *arg) {
     ESP_LOGI(TAG, "chat req free=%u maxblk=%u",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-    code = ds_chat(&hc, user, resp);
+    code = ds_chat(&hc, user, resp, news_turn);
     // 延时埋点:对话完(seg_chat 终点)
     s_lat_chat_us = esp_timer_get_time();
     ESP_LOGI(TAG, "lat seg_chat=%lldms",
              s_lat_asr_us ? (long long)((s_lat_chat_us - s_lat_asr_us) / 1000) : -1LL);
     ESP_LOGI(TAG, "chat resp code=%d free=%u", code, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+    if (news_turn)
+        ESP_LOGI(TAG, "news evidence queries=%d annotations=%d",
+                 (int)s_ws_hit_queries, (int)s_ws_hit_annotations);
     if (s_abort) goto done;
     demo_stream_ds_heap(false);              // 回包到手:画布回来,答话即上屏
     if (code != 200 || !resp[0]) {           // resp 现已是反转义后的正文,无须再取 content
+        if (code == 200 && news_turn) {      // 新闻空答:服务端搜索/生成抽风,本次跳过不播不撒娇,下周期再来
+            ESP_LOGW(TAG, "news empty content, skip this turn (no TTS, no tail)");
+            goto done;
+        }
         char m[48]; snprintf(m, sizeof(m), "对话失败(%d)", code);
         fail(m, my_play); goto out;
     }
@@ -1045,11 +1128,28 @@ static void ds_task(void *arg) {
     demo_stream_ds_notify(0, "回答中…");
     hist_append(0, user);
     hist_append(1, reply);
+    // 播报收尾撒娇(2026-12-02 爵爷三令):新闻轮 TTS 尾部追加一句傲娇求搭话,
+    // 只出声——上屏/入史仍是纯新闻正文;正常对话轮不追加,免与正常链路混淆。
+    const char *tts_text = reply;
+    if (news_turn) {
+        static const char *TAILS[] = {
+            "呐,有兴趣的话,陪本小姐聊聊嘛",
+            "哼,才不是特意给你念的呢,顺便活动一下手指罢了",
+            "念完了,白米饭没白吃,陪本小姐说说话呗",
+        };
+        static int tail_idx;
+        const char *tail = TAILS[tail_idx++ % 3];
+        size_t rem = DS_TEXT_CAP - rl - 1;
+        if (rem > 8) {                       // 放不下就舍弃尾巴,新闻正文不砍
+            strncat(reply, tail, rem);
+            ESP_LOGI(TAG, "news tail+%d: %.60s", tail_idx % 3, tail);
+        }
+    }
     // TTS 流播
     esp_http_client_handle_t th = NULL;
     demo_stream_ds_heap(true);               // TTS 也是 TLS 握手:让渡
     ESP_LOGI(TAG, "tts req free=%u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
-    code = ds_tts_start(&hc, reply, &th);
+    code = ds_tts_start(&hc, tts_text, &th);
     demo_stream_ds_heap(false);              // 握手完即归还:随后 PLAY 换图标重绘须有画布
     ESP_LOGI(TAG, "tts resp code=%d free=%u", code, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
     if (code != 200) {
@@ -1129,6 +1229,25 @@ void ds_turn_stop(void) {
     }
 }
 
+// 隐藏对话轮(2026-12-02 定时新闻):免录音免 ASR,txt 直接作 user 上云。
+// 状态机与 ds_turn_stop 的 THINK 段同构;互斥沿用:THINK/REC/PLAY 忙即拒(调用方先查)。
+void ds_turn_text(const char *txt) {
+    if (!ds_ready() || !txt || !txt[0]) return;
+    lock();
+    if (s_state != DS_IDLE) { unlock(); return; }   // 忙即跳过,不抢轮
+    demo_stream_msg_clear();
+    s_abort = false;
+    s_news_turn = true;
+    s_state = DS_THINK;
+    unlock();
+    stream_set_paused(true);
+    demo_stream_ds_notify(0, "新闻播报…");
+    if (xTaskCreate(ds_task, "ds_cloud", 10240, NULL, 4, NULL) != pdPASS) {
+        s_news_turn = false;
+        fail("上云任务创建失败", NULL);
+    }
+}
+
 // 上云链路自检(2026-11-23):0.5s 静音走一遍 ASR,只打日志不上屏。免按键复现「卡 THINK」。
 void ds_selftest(void) {
     if (!ds_ready()) { ESP_LOGW(TAG, "selftest: ds not ready"); return; }   // 先建 auth,否则 401
@@ -1161,7 +1280,7 @@ void ds_selftest(void) {
     ESP_LOGI(TAG, "selftest: asr rc=%d free=%u body=%.80s", rc,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT), resp);
     if (rc == 200) {                            // 顺路验 chat 与正文解析(flash 响应体积)
-        rc = ds_chat(&hc, "说一句你好", resp);
+        rc = ds_chat(&hc, "说一句你好", resp, false);
         ESP_LOGI(TAG, "selftest: chat rc=%d got=%d len=%u txt=%.40s free=%u", rc,
                  (int)(resp[0] != 0), (unsigned)strlen(resp), resp,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));

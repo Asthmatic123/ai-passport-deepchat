@@ -37,14 +37,20 @@ int  demo_playback_mode(void);               // 0=屏保 1=待机
 void demo_playback_touch(void);              // 重置 120s 计时
 void demo_playback_hold(bool on);            // 暂停 120s 计时(对话/文字页中)
 void demo_playback_page(bool on);            // 全屏文字页在身:停播/退页重贴续播
+void demo_playback_wake_remote(void);        // 非按键亮屏(定时播报用):屏保→待机切态+重置计时
 void demo_playback_msg_trim(bool free_it);   // 上云期让渡气泡画布(13.2KB)
 void demo_playback_restore(void);           // 退页即时整屏重贴底图+小鲸
 bool prov_active(void);                     // 配网页在身
+bool prov_news_on(void);                    // 定时新闻播报勾选(默认关)
+void prov_news_set(bool on);                // 主界面第六图标:写同一 NVS key,即时生效
+void ds_news_activity(void);                // 按键活动打点(定时播报据此跳过)
+bool ds_news_idle(void);                    // 距上次按键 >60s(对话/录音忙闲由调用方另查)
 void prov_start(void);                      // 齿轮:开 AP+配网页+屏显二维码
 void prov_exit(void);                       // 退配网页
 int  prov_get(const char *key, char *buf, size_t cap);   // 读 NVS("ssid"/"pass"/"dkey")
 void demo_playback_bubble_refresh(void);      // 2026-11-23:字幕出字后强贴气泡(不靠一次性 dirty)
-int  demo_stream_icon_sel(void);             // 焦点:0音量− 1音量+ 2台词卡/Mic 3展开 4齿轮
+int  demo_stream_icon_sel(void);             // 焦点:0音量− 1音量+ 2台词卡/Mic 3展开 4齿轮 5新闻播报
+bool demo_stream_news_on(void);              // 新闻播报当前态(图标三态/签名用,stream_task 每拍刷新)
 bool demo_stream_icon_pressed(void);         // OK 按下态
 int  demo_stream_ui_state(void);             // 卡六态:0待机 1录音 2识别 3用户 4思考 5回答
 int  demo_stream_ui_tone(void);              // 文字色档:0象牙白 1暖金 2红(错) 3冰青 4琥珀 5珊瑚

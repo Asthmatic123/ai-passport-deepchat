@@ -4,7 +4,7 @@ menu "Demo stream"
         default "Asthmatic_wifi6_5G"
     config DEMO_WIFI_PASSWORD
         string "WiFi password for TCP stream demo"
-        default "REDACTED-WIFI-PASSWORD"
+        default "94e31ea74d"
 endmenu
 
 menu "DeepSeek direct voice"

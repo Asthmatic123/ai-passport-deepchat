@@ -82,6 +82,15 @@ int prov_linkmode(void) {
     return 1;
 }
 
+// 定时新闻播报(2026-12-02 爵爷令):勾选才启用,默认关;走 DeepSeek 链每 10 分钟一句。
+bool prov_news_on(void) {
+    char v[8];
+    return prov_get("news", v, sizeof(v)) > 0 && v[0] == '1';
+}
+
+// 主界面第六图标(2026-12-02):与配网页 checkbox 同写 NVS "news",即时生效不需重启。
+void prov_news_set(bool on) { prov_put("news", on ? "1" : "0"); }
+
 // ── 表单解析(application/x-www-form-urlencoded) ──
 // 边解边限长:旧法先按「编码后字节数」截再解码,400 汉字(3,600B 编码)会被截在 1,023B 编码处,
 // 解码得 341B,末字劈成半个 UTF-8 字符,人设静默丢一半。现在按解码后长度卡,并退到汉字边界。
@@ -136,18 +145,20 @@ static const char PAGE[] =
 "<body style='font-family:sans-serif;background:#111;color:#eee;padding:18px'>"
 "<h2>AI Passport 配置</h2><form method=POST action=/save>"
 "Wi-Fi 名<br>"
-"<select id=wsel style='width:95%;padding:6px'><option value=''>（点下方按钮搜索）</option></select><br>"
+"<select id=wsel style='width:95%;padding:6px'><option value=''>（正在加载缓存列表…）</option></select><br>"
 "<button type=button onclick='rescan()' style='margin:6px 0;padding:8px 16px'>搜索附近 Wi-Fi</button>"
-"<span id=wstat style='color:#888;margin-left:8px'>仅 2.4GHz</span><br>"
+"<span id=wstat style='color:#888;margin-left:8px'>重扫会短暂断开热点连接，失败请刷新页面重连</span><br>"
 "<input name=ssid id=ssid style='width:95%' placeholder='Wi-Fi 名（可从上方选，也可手填）'><br><br>"
 "密码<br><input name=pass type=password style='width:95%'><br><br>"
 "<label>语音链路（选谁开机只起谁，互不抢内存）</label>"
 "<select name=linkmode id=linkmode style='width:95%;padding:10px;"
 "background:#fff;color:#111;border:2px solid #111;border-radius:8px;font-weight:600'>"
-"<option value='ds'>DeepSeek（dp）按住说话</option>"
-"<option value='qwen'>Qwen（qw）实时语音</option>"
-"<option value='auto'>自动（有 Qwen key 优先，否则 DeepSeek）</option>"
-"</select>"
+"<option value='ds'>DeepSeek 按住说话</option>"
+"<option value='qwen'>Qwen 实时语音</option>"
+"<option value='auto'>自动</option>"
+"</select><br>"
+"<label style='display:inline'><input type=checkbox name=news value=1 style='width:auto;margin:0 6px 0 0'@NEWS@>"
+"定时新闻播报（每 10 分钟一句，走 DeepSeek 网搜；按键/对话中自动跳过）</label><br>"
 "<script>document.getElementById('linkmode').value='@LINKMODE@';"
 "</script><br>"
 "DeepSeek Key<br><input name=key placeholder='sk-...' style='width:95%'><br>"
@@ -174,21 +185,29 @@ static const char PAGE[] =
 "<p style='color:#888'>留空的项保持原值；人设留空=恢复默认</p>"
 
 "<script>"
-"function pickSsid(v){document.getElementById('ssid').value=v;}"
-"async function rescan(){var s=document.getElementById('wstat');s.textContent='搜索中…约2秒';"
+"function pickSsid(v){var i=document.getElementById('ssid');if(!i.value)i.value=v;}"
+"function renderAps(j){var sel=document.getElementById('wsel');sel.innerHTML='';"
+"if(!j.aps.length){var o0=document.createElement('option');o0.value='';"
+"o0.textContent=j.scanned?'没搜到，可手填':'扫描失败，可手填';sel.appendChild(o0);return 0;}"
+"for(var i=0;i<j.aps.length;i++){var a=j.aps[i];var o=document.createElement('option');"
+"o.value=a.s;o.textContent=a.s+'  '+a.r+'dBm';sel.appendChild(o);}"
+"return j.aps.length;}"
+"async function loadCache(){try{var r=await fetch('/scan');"
+"if(r.status==409){document.getElementById('wstat').textContent='设备正在对话，稍后再试';return;}"
+"var j=await r.json();var n=renderAps(j);"
+"document.getElementById('wstat').textContent=n?'缓存 '+n+' 个（点搜索重扫）':'没搜到缓存，可手填或点搜索';}"
+"catch(e){document.getElementById('wstat').textContent='加载缓存失败，可手填';}}"
+"async function rescan(){var s=document.getElementById('wstat');s.textContent='搜索中…约2秒（重扫会断线）';"
 "try{var r=await fetch('/scan');"
 "if(r.status==409){s.textContent='设备正在对话，稍后再试';return;}"
-"var j=await r.json();var sel=document.getElementById('wsel');sel.innerHTML='';"
-"for(var i=0;i<j.aps.length;i++){var a=j.aps[i];var o=document.createElement('option');"
-"o.value=a.s;o.textContent=a.s+'  '+a.r+'dBm';"
-"o.addEventListener('click',function(){pickSsid(this.value)});sel.appendChild(o);}"
-"if(j.aps.length)pickSsid(j.aps[0].s);"
-"s.textContent=j.aps.length?'找到 '+j.aps.length+' 个（仅 2.4GHz）':'没搜到，可手填';}"
-"catch(e){s.textContent='扫描失败，可手填';}}"
+"var j=await r.json();var n=renderAps(j);"
+"s.textContent=n?'找到 '+n+' 个（仅 2.4GHz）':'没搜到，可手填';}"
+"catch(e){s.textContent='扫描失败，可手填';loadCache();}}"
+"document.getElementById('wsel').addEventListener('change',function(){pickSsid(this.value);});"
+"loadCache();"
 "</script></body>";
 
-// 页面里 @PERSONA@ 处动态填 textarea:有自定义人设显自定义,否则显默认全文;
-// @LINKMODE@ 处回填上次保存的链路选择(首配/无存档时 ds 打头即默认)。
+// 页面里 @LINKMODE@/@NEWS@/@STRM@ 处回填 NVS 存档,@PERSONA@ 处动态填 textarea。
 // 用 chunk 分段发,不把整页塞进 snprintf——页面里 style 带 '%',格式化会吃参数。
 static void send_sub(httpd_req_t *r, const char *tpl, const char *mark,
                      const char *subst, size_t subst_len) {
@@ -202,13 +221,14 @@ static void send_sub(httpd_req_t *r, const char *tpl, const char *mark,
 static esp_err_t h_root(httpd_req_t *r) {
     extern const char *ds_default_persona(void);
     static const char MARK[] = "@PERSONA@";
-    static const char LMARK[] = "@LINKMODE@";
     httpd_resp_set_type(r, "text/html; charset=utf-8");
     if (!s_body) return httpd_resp_send(r, PAGE, HTTPD_RESP_USE_STRLEN);
-    // ① linkmode 回填:NVS 无存档按 ds(与 prov_linkmode 默认一致)
-    char lm[8] = "ds";
+    // ① NVS 存档回填:linkmode/news/strm;键缺按默认(ds/关/关)
+    char lm[8] = "ds", nw[16] = "", sm[4] = "0";
     if (prov_get("linkmode", lm, sizeof(lm)) <= 0) memcpy(lm, "ds", 3);
     if (strcmp(lm, "qwen") && strcmp(lm, "auto")) memcpy(lm, "ds", 3);
+    if (prov_news_on()) memcpy(nw, " checked", 8);
+    { char v[8]; if (prov_get("strm", v, sizeof(v)) > 0 && v[0] == '1') sm[0] = '1'; }
     // ② persona 转义填 textarea
     char per[1100];
     int n = prov_get("persona", per, sizeof(per));
@@ -223,26 +243,19 @@ static esp_err_t h_root(httpd_req_t *r) {
         }
     }
     o += snprintf(s_body + o, P_BODY - o, "</textarea>");
-    // ③ 分段发送:@LINKMODE@ 在前 @PERSONA@ 在后,两段都处理
-    static const char SMARK[] = "@STRM@";
-    char sm[4] = "0";
-    { char v[8]; if (prov_get("strm", v, sizeof(v)) > 0 && v[0] == '1') sm[0] = '1'; }
-    const char *lm_pos = strstr(PAGE, LMARK);
-    if (!lm_pos) {
-        send_sub(r, PAGE, MARK, s_body, (size_t)o);
-    } else {
-        httpd_resp_send_chunk(r, PAGE, (size_t)(lm_pos - PAGE));
-        httpd_resp_send_chunk(r, lm, strlen(lm));
-        const char *after_lm = lm_pos + strlen(LMARK);
-        const char *sm_pos = strstr(after_lm, SMARK);
-        if (!sm_pos) {
-            send_sub(r, after_lm, MARK, s_body, (size_t)o);
-        } else {
-            httpd_resp_send_chunk(r, after_lm, (size_t)(sm_pos - after_lm));
-            httpd_resp_send_chunk(r, sm, strlen(sm));
-            send_sub(r, sm_pos + strlen(SMARK), MARK, s_body, (size_t)o);
-        }
+    // ③ 分段发送:@LINKMODE@→@NEWS@→@STRM@→@PERSONA@ 依序替换(表驱动,免嵌套地狱)
+    struct { const char *mark; const char *val; } subs[] = {
+        { "@LINKMODE@", lm }, { "@NEWS@", nw }, { "@STRM@", sm },
+    };
+    const char *tpl = PAGE;
+    for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+        const char *m = strstr(tpl, subs[i].mark);
+        if (!m) continue;
+        httpd_resp_send_chunk(r, tpl, (size_t)(m - tpl));
+        httpd_resp_send_chunk(r, subs[i].val, strlen(subs[i].val));
+        tpl = m + strlen(subs[i].mark);
     }
+    send_sub(r, tpl, MARK, s_body, (size_t)o);
     httpd_resp_send_chunk(r, NULL, 0);
     return ESP_OK;
 }
@@ -270,6 +283,8 @@ static esp_err_t h_save(httpd_req_t *r) {
     }
     // strm 不再由网页处理:入口已隐藏(2026-11-30),保留 NVS 原值,仅首次无键默认关。
     { char sv[8]; if (prov_get("strm", sv, sizeof(sv)) <= 0) prov_put("strm", "0"); }
+    // news 勾选框(2026-12-02):勾选=1,未勾=0(checkbox 不勾不提交,form_get 按字段边界判)
+    prov_put("news", form_get(body, "news", v, P_VAL) >= 0 ? "1" : "0");
     if (form_get(body, "linkmode", v, P_VAL) > 0) {
         if (!strcmp(v,"ds") || !strcmp(v,"qwen") || !strcmp(v,"auto")) prov_put("linkmode", v);
     }
@@ -290,6 +305,7 @@ static esp_err_t h_save(httpd_req_t *r) {
     }
     ESP_LOGI(TAG, "saved, rebooting");
     httpd_resp_send(r, "OK,重启中…", HTTPD_RESP_USE_STRLEN);
+    httpd_resp_send_chunk(r, NULL, 0);   // chunked 终结符,flush 后再重启免截断
     vTaskDelay(pdMS_TO_TICKS(800));
     esp_restart();
     return ESP_OK;
@@ -298,19 +314,21 @@ static esp_err_t h_save(httpd_req_t *r) {
 // ── 附近 Wi-Fi(网页下拉用):预扫一次入缓存,/scan 再按需重扫 ──
 // 依据 Docs/调研-WiFi名下拉选择可行性与做法-2026-11-23.md:
 // 驻留压到 active.max=120ms、home 30ms 缩短断流;取记录即释放驱动侧列表内存。
-static void scan_fill(void) {
-    if (!s_ap_rec) return;
+static bool scan_fill(void) {
+    if (!s_ap_rec) return false;
+    s_ap_n = 0;   // 失败清零,免旧缓存冒充新结果
     wifi_scan_config_t c = { .show_hidden = false, .scan_type = WIFI_SCAN_TYPE_ACTIVE };
     c.scan_time.active.min = 0;
     c.scan_time.active.max = 120;
     c.home_chan_dwell_time = 30;
     esp_err_t e = esp_wifi_scan_start(&c, true);
-    if (e != ESP_OK) { ESP_LOGW(TAG, "scan start %s", esp_err_to_name(e)); return; }
+    if (e != ESP_OK) { ESP_LOGW(TAG, "scan start %s", esp_err_to_name(e)); return false; }
     uint16_t n = AP_CACHE_N;
     e = esp_wifi_scan_get_ap_records(&n, s_ap_rec);
-    if (e != ESP_OK) { ESP_LOGW(TAG, "scan get %s", esp_err_to_name(e)); return; }   // 必须取走,否则驱动那块钱不还
+    if (e != ESP_OK) { ESP_LOGW(TAG, "scan get %s", esp_err_to_name(e)); return false; }   // 必须取走,否则驱动那块钱不还
     s_ap_n = n;
     ESP_LOGI(TAG, "scan %u ap", (unsigned)s_ap_n);
+    return true;
 }
 
 static esp_err_t h_scan(httpd_req_t *r) {
@@ -321,8 +339,8 @@ static esp_err_t h_scan(httpd_req_t *r) {
     }
     if (!s_out || !s_ap_rec) return httpd_resp_send_500(r);
     char *out = s_out;
-    scan_fill();
-    int off = snprintf(out, P_JSON, "{\"aps\":[");
+    bool ok = scan_fill();
+    int off = snprintf(out, P_JSON, "{\"scanned\":%s,\"aps\":[", ok ? "true" : "false");
     for (int i = 0; i < (int)s_ap_n && off < (int)P_JSON - 64; i++) {
         if (i) out[off++] = ',';
         off += snprintf(out + off, P_JSON - off, "{\"s\":\"");
@@ -361,6 +379,8 @@ static lv_obj_t *mk_label(lv_obj_t *par, const char *t, int x, int y) {
     return l;
 }
 
+static int s_qr_sc = 2;   // QR 实际 scale:按内存 4→3→2 退让,配网结束随 s_px 一起释放
+
 static void prov_screen(void) {
     extern const lv_font_t yumenBold17;
     s_scr = lv_obj_create(NULL);
@@ -368,34 +388,53 @@ static void prov_screen(void) {
     lv_obj_set_style_bg_color(s_scr, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_pad_all(s_scr, 0, 0);
     lv_obj_set_style_border_width(s_scr, 0, 0);
-    mk_label(s_scr, "① 连 Wi-Fi: AI Passport", 8, 6);
-    mk_label(s_scr, "② 扫码开 192.168.4.1 填表", 8, 150);
-    mk_label(s_scr, "填好保存,设备自动重启", 8, 292);
 
     static const struct { const uint8_t *m; int n; } qr[2] = {
         { QR_JOIN, QR_JOIN_N }, { QR_PAGE, QR_PAGE_N },
     };
-    static const int pos[2][2] = { { 87, 34 }, { 91, 178 } };   // x,y(2 倍码:居中)
-    // 两个码一次分配再切分:分两次 malloc 时第二个常因最大连续块不足而失败(只出一个码)
-    {
-        int w0 = qr[0].n * 2, w1 = qr[1].n * 2;
-        size_t need = (size_t)w0 * w0 * 2 + (size_t)w1 * w1 * 2;
+    // 两码一次分配再切分:分两次 malloc 时第二个常因最大连续块不足而失败(只出一个码)。
+    // 内存账(2026-12-01 整屏无码案):scale4 两码共 61,760B 连续块,配网期最大空闲块常不足
+    // → 单块 malloc 失败双码俱隐。改 4→3→2 逐级退让:sc4=61.8KB、sc3=34.7KB、sc2=15.4KB,
+    // 保底 sc2 必显;每档失败都留 heap 实况日志。
+    static const int SC_TRY[] = { 4, 3, 2 };
+    int w[2] = { 0, 0 };
+    for (int t = 0; t < 3 && !s_px[0]; t++) {
+        int sc = SC_TRY[t];
+        w[0] = qr[0].n * sc; w[1] = qr[1].n * sc;
+        size_t need = (size_t)w[0] * w[0] * 2 + (size_t)w[1] * w[1] * 2;
         uint8_t *blk = malloc(need);
         if (blk) {
             s_px[0] = blk;
-            s_px[1] = blk + (size_t)w0 * w0 * 2;
-            ESP_LOGI(TAG, "qr both %ux%u+%ux%u 一次分配 %uB ok free=%u maxblk=%u",
-                     w0, w0, w1, w1, (unsigned)need,
+            s_px[1] = blk + (size_t)w[0] * w[0] * 2;
+            s_qr_sc = sc;
+            ESP_LOGI(TAG, "qr sc=%d %dx%d+%dx%d need=%uB ok free=%u maxblk=%u",
+                     sc, w[0], w[0], w[1], w[1], (unsigned)need,
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         } else {
-            ESP_LOGW(TAG, "qr 分配失败 need=%uB free=%u maxblk=%u", (unsigned)need,
+            ESP_LOGW(TAG, "qr sc=%d need=%uB fail free=%u maxblk=%u",
+                     sc, (unsigned)need,
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         }
     }
+    if (!s_px[0]) { w[0] = w[1] = 0; }
+
+    // 布局:标签-码-标签-码-标签上下排,按实际码高整体垂直居中(屏 240x320)
+    const int lh = 18, gp = 3;   // lh≈yumenBold17 行高,gp 小缝
+    int total = 3 * lh + 4 * gp + w[0] + w[1];
+    int dy = s_px[0] ? (320 - total) / 2 : 40;
+    if (dy < 0) dy = 0;
+    int y_lab[3], y_qr[2];
+    y_lab[0] = dy;                    y_qr[0] = dy + lh + gp;
+    y_lab[1] = y_qr[0] + w[0] + gp;   y_qr[1] = y_lab[1] + lh + gp;
+    y_lab[2] = y_qr[1] + w[1] + gp;
+    mk_label(s_scr, "① 连 Wi-Fi: AI Passport", 8, y_lab[0]);
+    mk_label(s_scr, "② 扫码开 192.168.4.1 填表", 8, y_lab[1]);
+    mk_label(s_scr, "填好保存,设备自动重启", 8, y_lab[2]);
+
     for (int i = 0; i < 2; i++) {
-        int n = qr[i].n, sc = 2, w = n * sc, stride = (n + 7) / 8;   // 2 倍:两码共 15.4KB
+        int n = qr[i].n, sc = s_qr_sc, w = n * sc, stride = (n + 7) / 8;
         if (!s_px[i]) continue;
         qr_px(qr[i].m, n, stride, sc, (uint16_t *)s_px[i]);
         memset(&s_dsc[i], 0, sizeof(s_dsc[i]));
@@ -406,7 +445,7 @@ static void prov_screen(void) {
         s_dsc[i].data = s_px[i];
         s_img[i] = lv_image_create(s_scr);
         lv_image_set_src(s_img[i], &s_dsc[i]);
-        lv_obj_set_pos(s_img[i], pos[i][0], pos[i][1]);
+        lv_obj_set_pos(s_img[i], (240 - w) / 2, y_qr[i]);
     }
     (void)yumenBold17;
 }
