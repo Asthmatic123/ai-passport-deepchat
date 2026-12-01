@@ -82,6 +82,15 @@ int prov_linkmode(void) {
     return 1;
 }
 
+// 定时新闻播报(2026-12-02 爵爷令):勾选才启用,默认关;走 DeepSeek 链每 10 分钟一句。
+bool prov_news_on(void) {
+    char v[8];
+    return prov_get("news", v, sizeof(v)) > 0 && v[0] == '1';
+}
+
+// 主界面第六图标(2026-12-02):与配网页 checkbox 同写 NVS "news",即时生效不需重启。
+void prov_news_set(bool on) { prov_put("news", on ? "1" : "0"); }
+
 // ── 表单解析(application/x-www-form-urlencoded) ──
 // 边解边限长:旧法先按「编码后字节数」截再解码,400 汉字(3,600B 编码)会被截在 1,023B 编码处,
 // 解码得 341B,末字劈成半个 UTF-8 字符,人设静默丢一半。现在按解码后长度卡,并退到汉字边界。
@@ -153,7 +162,9 @@ static const char PAGE[] =
 "<option value='ds'>DeepSeek 按住说话</option>"
 "<option value='qwen'>Qwen 实时语音</option>"
 "<option value='auto'>自动</option>"
-"</select>"
+"</select><br>"
+"<label style='display:inline'><input type=checkbox name=news value=1 style='width:auto;margin:0 6px 0 0'@NEWS@>"
+"定时新闻播报（每 10 分钟一句，走 DeepSeek 网搜；按键/对话中自动跳过）</label><br>"
 "<script>document.getElementById('linkmode').value='@LINKMODE@';"
 "</script><br>"
 "DeepSeek Key<br><input name=key placeholder='sk-...' style='width:95%'><br>"
@@ -216,8 +227,7 @@ static const char PAGE[] =
 "loadCache();"
 "</script></body>";
 
-// 页面里 @PERSONA@ 处动态填 textarea:有自定义人设显自定义,否则显默认全文;
-// @LINKMODE@ 处回填上次保存的链路选择(首配/无存档时 ds 打头即默认)。
+// 页面里 @LINKMODE@/@NEWS@/@STRM@ 处回填 NVS 存档,@PERSONA@ 处动态填 textarea。
 // 用 chunk 分段发,不把整页塞进 snprintf——页面里 style 带 '%',格式化会吃参数。
 static void send_sub(httpd_req_t *r, const char *tpl, const char *mark,
                      const char *subst, size_t subst_len) {
@@ -231,13 +241,14 @@ static void send_sub(httpd_req_t *r, const char *tpl, const char *mark,
 static esp_err_t h_root(httpd_req_t *r) {
     extern const char *ds_default_persona(void);
     static const char MARK[] = "@PERSONA@";
-    static const char LMARK[] = "@LINKMODE@";
     httpd_resp_set_type(r, "text/html; charset=utf-8");
     if (!s_body) return httpd_resp_send(r, PAGE, HTTPD_RESP_USE_STRLEN);
-    // ① linkmode 回填:NVS 无存档按 ds(与 prov_linkmode 默认一致)
-    char lm[8] = "ds";
+    // ① NVS 存档回填:linkmode/news/strm;键缺按默认(ds/关/关)
+    char lm[8] = "ds", nw[16] = "", sm[4] = "0";
     if (prov_get("linkmode", lm, sizeof(lm)) <= 0) memcpy(lm, "ds", 3);
     if (strcmp(lm, "qwen") && strcmp(lm, "auto")) memcpy(lm, "ds", 3);
+    if (prov_news_on()) memcpy(nw, " checked", 8);
+    { char v[8]; if (prov_get("strm", v, sizeof(v)) > 0 && v[0] == '1') sm[0] = '1'; }
     // ② persona 转义填 textarea
     char per[1100];
     int n = prov_get("persona", per, sizeof(per));
@@ -252,26 +263,19 @@ static esp_err_t h_root(httpd_req_t *r) {
         }
     }
     o += snprintf(s_body + o, P_BODY - o, "</textarea>");
-    // ③ 分段发送:@LINKMODE@ 在前 @PERSONA@ 在后,两段都处理
-    static const char SMARK[] = "@STRM@";
-    char sm[4] = "0";
-    { char v[8]; if (prov_get("strm", v, sizeof(v)) > 0 && v[0] == '1') sm[0] = '1'; }
-    const char *lm_pos = strstr(PAGE, LMARK);
-    if (!lm_pos) {
-        send_sub(r, PAGE, MARK, s_body, (size_t)o);
-    } else {
-        httpd_resp_send_chunk(r, PAGE, (size_t)(lm_pos - PAGE));
-        httpd_resp_send_chunk(r, lm, strlen(lm));
-        const char *after_lm = lm_pos + strlen(LMARK);
-        const char *sm_pos = strstr(after_lm, SMARK);
-        if (!sm_pos) {
-            send_sub(r, after_lm, MARK, s_body, (size_t)o);
-        } else {
-            httpd_resp_send_chunk(r, after_lm, (size_t)(sm_pos - after_lm));
-            httpd_resp_send_chunk(r, sm, strlen(sm));
-            send_sub(r, sm_pos + strlen(SMARK), MARK, s_body, (size_t)o);
-        }
+    // ③ 分段发送:@LINKMODE@→@NEWS@→@STRM@→@PERSONA@ 依序替换(表驱动,免嵌套地狱)
+    struct { const char *mark; const char *val; } subs[] = {
+        { "@LINKMODE@", lm }, { "@NEWS@", nw }, { "@STRM@", sm },
+    };
+    const char *tpl = PAGE;
+    for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+        const char *m = strstr(tpl, subs[i].mark);
+        if (!m) continue;
+        httpd_resp_send_chunk(r, tpl, (size_t)(m - tpl));
+        httpd_resp_send_chunk(r, subs[i].val, strlen(subs[i].val));
+        tpl = m + strlen(subs[i].mark);
     }
+    send_sub(r, tpl, MARK, s_body, (size_t)o);
     httpd_resp_send_chunk(r, NULL, 0);
     return ESP_OK;
 }
@@ -316,6 +320,8 @@ static esp_err_t h_save(httpd_req_t *r) {
     }
     // strm 不再由网页处理:入口已隐藏(2026-11-30),保留 NVS 原值,仅首次无键默认关。
     { char sv[8]; if (prov_get("strm", sv, sizeof(sv)) <= 0) prov_put("strm", "0"); }
+    // news 勾选框(2026-12-02):勾选=1,未勾=0(checkbox 不勾不提交,form_get 按字段边界判)
+    prov_put("news", form_get(body, "news", v, P_VAL) >= 0 ? "1" : "0");
     if (form_get(body, "linkmode", v, P_VAL) > 0) {
         if (!strcmp(v,"ds") || !strcmp(v,"qwen") || !strcmp(v,"auto")) prov_put("linkmode", v);
     }

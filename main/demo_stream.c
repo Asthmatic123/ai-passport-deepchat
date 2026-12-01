@@ -51,16 +51,21 @@ static bool s_page_on;                    // 全页浏览在身(定义在后,先
 static void ds_page_exit(void);           // 前向:退页/换焦点时收浏览态
 static int s_volume = 60;                 // 音量百分比
 // 2026-11-24 新版 5 焦点一阶循环:①音量− ②音量+ ③台词卡/Mic ④展开 ⑤齿轮;默认 ③
+// 2026-12-02 爵爷终定轮转序:VOLM(0)→VOLP(1)→NEWS(2)→CARD(3)→CHEV(4)→GEAR(5)
+// 音量+ 按 DOWN 一步即到报纸;开机默认 CARD=3。case 全用常量,勿用裸数字。
 #define UI_FOC_VOLM 0
 #define UI_FOC_VOLP 1
-#define UI_FOC_CARD 2
-#define UI_FOC_CHEV 3
-#define UI_FOC_GEAR 4
+#define UI_FOC_NEWS 2
+#define UI_FOC_CARD 3
+#define UI_FOC_CHEV 4
+#define UI_FOC_GEAR 5
 static int  s_icon_sel = UI_FOC_CARD;
 static volatile bool s_icon_pressed;      // OK 按下态(仅绘制用)
 static volatile bool s_mic_held;          // mic 物理按住期(2026-11-23 爵爷令:仅此段锁键)
+static volatile bool s_news_on;           // 新闻播报态缓存:stream_task 每拍刷新,NVS 不直读绘制路径
 
 int  demo_stream_icon_sel(void) { return s_icon_sel; }
+bool demo_stream_news_on(void) { return s_news_on; }
 bool demo_stream_wifi_ok(void) { return s_wifi_ok; }
 int  demo_stream_volume(void) { return s_volume; }        // 音量百分比
 bool demo_stream_icon_pressed(void) { return s_icon_pressed; }
@@ -167,7 +172,8 @@ bool demo_stream_ui_text(char *buf, size_t cap) {
 int demo_stream_ui_sig(void) {
     int st = demo_stream_ui_state();
     int sec = st == 1 ? demo_stream_rec_secs() : (st == 2 || st == 4 ? demo_stream_ui_secs() : 0);
-    return ((demo_stream_icon_sel() * 2 + (s_icon_pressed ? 1 : 0)) * 7 + st) * 64 + (sec & 63);
+    return ((demo_stream_icon_sel() * 2 + (s_icon_pressed ? 1 : 0)) * 7 + st) * 64 + (sec & 63)
+           + (s_news_on ? 65536 : 0);   // 高位:新闻态变→整图重贴(图标在顶栏,非卡区)
 }
 static volatile bool s_paused;            // 对话激活→停推流收/刷
 static inline bool stream_paused(void);   // 前向声明(stream_task 在用)
@@ -464,6 +470,7 @@ static void on_got_ip(void *a, esp_event_base_t b, int32_t id, void *d) {
     ESP_LOGI("stream", "IP: " IPSTR, IP2STR(&e->ip_info.ip));
     s_wifi_ok = true;
     s_wifi_ever = true;
+    ds_sntp_start();                            // SNTP 对时:新闻 prompt 日期锚(2026-12-02 幻觉根修)
     stream_video_wifi_up(true);
     // WiFi 通即后台守护监听:PC 随时可接入抢占(不可手动退出)
     { extern bool prov_stream_on(void);
@@ -604,6 +611,33 @@ static void stream_task(void *arg) {
             next_wifi_retry = now + (int64_t)backoff_s * 1000000;
         }
         if (s_wifi_ok) backoff_s = 5;
+        // 定时新闻播报(2026-12-02 爵爷令):勾选开+静默 60s+全链空闲才播;
+        // 屏保中先亮屏再播,按键/对话/录音/qwen 会话中本次跳过不补,断电重启从头计。
+        {
+            static int64_t next_news;
+            extern bool prov_news_on(void);
+            extern bool ds_news_idle(void);
+            extern void ds_turn_text(const char *txt);
+            extern const char *ds_news_prompt(void);
+            extern bool ds_ready(void);
+            s_news_on = prov_news_on();
+            if (s_news_on && now >= next_news) {
+                next_news = now + 600000000LL;   // 正式 600s(验证期曾缩 75s,已验毕)
+                if (s_wifi_ok && !s_page_on && ds_state() == DS_IDLE && !qw_busy() &&
+                    !stream_video_active() && !prov_active() && ds_news_idle() && ds_ready()) {
+                    demo_playback_wake_remote();     // 屏保中也强行亮屏
+                    vTaskDelay(pdMS_TO_TICKS(500));  // 等切态淡出+贴底图(~0.4s)再上文字
+                    if (ds_state() == DS_IDLE && !qw_busy() && ds_news_idle())
+                        ds_turn_text(ds_news_prompt());
+                    else ESP_LOGI("stream", "news skip(race) ds=%d qw=%d",
+                                  (int)ds_state(), (int)qw_busy());
+                } else {
+                    ESP_LOGI("stream", "news skip busy ds=%d qw=%d vid=%d idle=%d",
+                             (int)ds_state(), (int)qw_busy(), (int)stream_video_active(),
+                             (int)ds_news_idle());
+                }
+            }
+        }
         static int64_t last_hb;
         if (now - last_hb > 5000000) {               // 心跳:锁可用性/状态(诊「键无反应」)
             last_hb = now;
@@ -979,6 +1013,7 @@ static const char *wifi_fail_text(void) {
 // DeepSeek 轮次(爵爷 2026-11-19 案)占 OK 短按:开录/停录上云;
 // MOSS realtime 原路保留,改走 OK 长按。
 void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
+    ds_news_activity();                     // 定时播报:任何按键都算用户活动(含被吞的唤醒键)
     if (demo_playback_wake((int)btn) || demo_playback_key_swallow((int)btn, (int)ev)) return;  // 屏保唤醒:只吞这一次按键
     // 仅真屏保(无待切态)才吞键;切态中已唤醒,放行,免得「唤醒后马上按 mic 没反应」
     if (demo_playback_mode() == 0 && demo_playback_pending() < 0) return;
@@ -1054,8 +1089,8 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
         return;
     }
     if ((btn == BSP_BTN_UP || btn == BSP_BTN_DOWN) && ev == BSP_BTN_CLICK && qw_ptt_busy()) return;
-    if (btn == BSP_BTN_UP   && ev == BSP_BTN_CLICK) { s_icon_sel = (s_icon_sel + 4) % 5; return; }  // 5 项轮转:音量±/mic/chevron/齿轮
-    if (btn == BSP_BTN_DOWN && ev == BSP_BTN_CLICK) { s_icon_sel = (s_icon_sel + 1) % 5; return; }
+    if (btn == BSP_BTN_UP   && ev == BSP_BTN_CLICK) { s_icon_sel = (s_icon_sel + 5) % 6; return; }  // 6 项轮转:VOLM/VOLP/NEWS/CARD/CHEV/GEAR(UP 反向)
+    if (btn == BSP_BTN_DOWN && ev == BSP_BTN_CLICK) { s_icon_sel = (s_icon_sel + 1) % 6; return; }
     if (btn != BSP_BTN_OK) return;
     switch (s_icon_sel) {
     case UI_FOC_VOLM:                       // ①音量−:OK 单击 -10
@@ -1113,6 +1148,15 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
         break;
     case UI_FOC_GEAR:                       // ⑤齿轮:配网(Wi-Fi + DeepSeek key)
         if (ev == BSP_BTN_CLICK) prov_start();
+        break;
+    case UI_FOC_NEWS:                       // ⑥新闻播报:OK 单击切 NVS "news",与配网页同源即时生效
+        if (ev == BSP_BTN_CLICK) {
+            s_news_on = !prov_news_on();
+            prov_news_set(s_news_on);
+            // 爵爷 2026-12-02 三令:切换弹一行小字确认(走答话通道,下一轮自然覆盖)
+            demo_stream_ds_notify(2, s_news_on ? "定时播报 开" : "定时播报 关");
+            ESP_LOGI("stream", "news toggle -> %d", (int)s_news_on);
+        }
         break;
     }
 }

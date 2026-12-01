@@ -164,6 +164,8 @@ static uint8_t s_ropen;                          // 片已开
 static uint32_t s_roff, s_rsz;                   // 当前片在容器内偏移/尺寸
 static int s_mode;                               // 0=屏保八片连播,1=待机动态段循环
 static int s_pending_mode = -1;                  // 待切目标态(由 tick 执行,避免持锁时延)
+static bool s_pending_faded;                     // 本次切态已淡出过(2026-12-02 闪烁/卡死修:失败重试勿反复 100→0 闪背光)
+static int s_pending_retry;                      // 拿锁失败次数:超 25 拍放弃切态抬亮,免长时间黑屏
 static bool s_fade_in;                           // 新片首帧写完後升回背光
 static bool s_dimmed;                            // 真=背光已降至 PB_DIM_PCT(省电)
 static bool s_base_again;                        // 进待机後第二 tick 再贴一次底图(键致 LVGL flush 会吞掉首贴)
@@ -220,6 +222,8 @@ static int s_dup;                                // 1=原尺寸 1:1(240 档),2=�
 #define C_ST_THINK    0xFE62   // 思考琥珀
 #define C_ST_ANSWER   0x6F36   // 回答薄荷绿
 #define C_HILITE      0xFE62   // 焦点暖金
+#define C_ICON_NEWS_OFF 0x632C // 新闻未激活:暗灰报纸 #626564(爵爷令:禁红)
+#define C_ICON_NEWS_X   0x9CD4 // 未激活角标 X:中灰 #9C9AA4(与 app 灰字同族)
 
 static inline uint16_t sw(uint16_t v) { return __builtin_bswap16(v); }
 
@@ -291,6 +295,14 @@ static void pb_top_row(int y, uint16_t *row) {
     pb_blit_icon(y, row, &PB_UI_VOLP, 218, 6, (sel == 1) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_VOL);
     if (sel == 0) pb_focus_box(y, row, 175, 5, 16, 16);
     if (sel == 1) pb_focus_box(y, row, 217, 5, 16, 16);
+    {   // 2026-12-02 爵爷终定:第六轮转项=右上 x213,y26 音量簇下的报纸(不分上下栏)。
+        // 选中(sel==5)加暖金焦点框,OK 单击切 NVS;本体右下勾/X 随开关态;底部不再重复画。
+        bool nw = demo_stream_news_on();
+        pb_blit_icon(y, row, &PB_UI_NEWS, 213, 26, nw ? C_TXT_AGENT : C_ICON_NEWS_OFF);
+        pb_blit_icon(y, row, nw ? &PB_UI_NEWS_CHK : &PB_UI_NEWS_X, 232, 44,
+                     nw ? C_ST_ANSWER : C_ICON_NEWS_X);
+        if (sel == 2) pb_focus_box(y, row, 212, 25, 26, 26);
+    }
 }
 
 // ── 台词卡文字:先折行成最多 3 行,再逐扫描行取墨迹(不建画布,省 14.9KB 堆) ──
@@ -463,7 +475,7 @@ static void pb_card_row(int y, uint16_t *row) {
     if (ly < 0 || ly >= UI_CARD_H) return;
     int st = demo_stream_ui_state();                       // 0待机 1录音 2识别 3用户 4思考 5回答
     bool active = (st == 1 || st == 2 || st == 4);
-    bool foc = (demo_stream_icon_sel() == 2);              // ③ 台词卡/Mic
+    bool foc = (demo_stream_icon_sel() == 3);              // ③ 台词卡/Mic
     uint16_t frame = active ? C_ACTIVE : (foc ? C_FRAME_FOC : C_FRAME_IDLE);
     for (int x = 0; x < UI_CARD_W; x++) {
         int px = UI_CARD_X + x;
@@ -491,10 +503,10 @@ static void pb_bottom_row(int y, uint16_t *row) {
     pb_card_row(y, row);
     int sel = demo_stream_icon_sel();
     bool pr = demo_stream_icon_pressed();
-    pb_blit_icon(y, row, &PB_UI_CHEV, 213, 252, (sel == 3) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_IDLE);
-    pb_blit_icon(y, row, &PB_UI_GEAR, 213, 288, (sel == 4) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_IDLE);
-    if (sel == 3) pb_focus_box(y, row, 212, 251, 26, 26);
-    if (sel == 4) pb_focus_box(y, row, 212, 287, 26, 26);
+    pb_blit_icon(y, row, &PB_UI_CHEV, 213, 252, (sel == 4) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_IDLE);
+    pb_blit_icon(y, row, &PB_UI_GEAR, 213, 288, (sel == 5) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_IDLE);
+    if (sel == 4) pb_focus_box(y, row, 212, 251, 26, 26);
+    if (sel == 5) pb_focus_box(y, row, 212, 287, 26, 26);
 }
 
 static int pb_outfunc(JDEC *jd, void *bitmap, JRECT *rect) {
@@ -540,7 +552,7 @@ static int pb_outfunc(JDEC *jd, void *bitmap, JRECT *rect) {
 
 void demo_playback_reset(void) {
     s_frame = -1; s_rid = 0; s_ropen = 0;
-    s_pending_mode = -1; s_fade_in = false; s_dimmed = false;
+    s_pending_mode = -1; s_pending_faded = false; s_fade_in = false; s_dimmed = false;
     extern volatile bool g_lcd_flush_skip;
     g_lcd_flush_skip = false;                    // 退播:LVGL 恢复刷屏
     bsp_display_backlight(100);                  // 推流接回/退播:亮度必达满,防卡黑
@@ -616,12 +628,19 @@ bool demo_playback_key_swallow(int btn, int ev) {
 bool demo_playback_wake(int btn) {               // 返回真:本次按键仅作唤醒,页面勿再执行功能
     s_act_us = esp_timer_get_time();
     if (!s_mode && s_pending_mode < 0) {         // 屏保→待机:tick 内淡出再切
-        s_pending_mode = 1;
+        s_pending_mode = 1; s_pending_faded = false; s_pending_retry = 0;
         s_wake_btn = btn;
         s_swallow_us = s_act_us + 350000;        // 350ms 兜底:CLICK 由按键任务迟合成
         return true;
     }
     return false;
+}
+
+// 定时新闻播报(2026-12-02):非按键来源强制亮屏——屏保中置切态,下个 tick 淡出切待机,
+// 并刷新 s_act_us 防 120s 无操作又立刻回屏保。须在 stream_task 上下文调(同 tick)。
+void demo_playback_wake_remote(void) {
+    s_act_us = esp_timer_get_time();
+    if (!s_mode && s_pending_mode < 0) { s_pending_mode = 1; s_pending_faded = false; s_pending_retry = 0; }
 }
 
 // 取容器内第 i 片:FPLY 串接 + FLYD 尾目录(u16 cnt + cnt×(u32 off,u32 size))
@@ -758,18 +777,24 @@ bool demo_playback_tick(void) {
     }
     if (!s_ui_ready) pb_ui_init();
     if (s_pending_mode >= 0) {                             // 切态:先淡出→换档→首帧後淡入
-        pb_bl_fade(100, 0);
+        // 从当前亮度淡出:屏保降亮期被新闻唤醒不先跳满 100 再灭(闪烁元凶之一)
+        if (!s_pending_faded) { pb_bl_fade(s_dimmed ? PB_DIM_PCT : 100, 0); s_pending_faded = true; }
         bool done = false;
         if (s_pending_mode) {                               // 进待机:底图 1:1 贴满,再逐帧写动带
             if (pb_lock(200)) { s_mode = 1; pb_idle_base(); bsp_lvgl_unlock(); done = true; }
         } else { s_mode = 0; pb_shuffle(); pb_goto_clip(0); done = true; }
-        if (done) { s_pending_mode = -1; s_frame = 0; s_fade_in = true; s_base_again = s_mode;
+        if (done) { s_pending_mode = -1; s_pending_faded = false; s_pending_retry = 0; s_frame = 0; s_fade_in = true; s_base_again = s_mode;
                     s_desk_done = false; }   // 底部文案随模式变(屏保「任意键激活」),须重贴一次
-        else { bsp_display_backlight(100); return false; }   // 锁被占:抬亮,下轮再切,勿跳底图
+        else if (++s_pending_retry > 25) {           // 500ms 内始终拿不到锁:放弃本次切态,抬亮防黑屏
+            ESP_LOGW("play", "mode switch lock busy>25, abort fade-in");
+            s_pending_mode = -1; s_pending_faded = false; s_pending_retry = 0;
+            bsp_display_backlight(100);
+            return false;
+        } else { return false; }                     // 锁被占:保持黑场下轮再切;抬亮会与下拍淡出形成闪烁
     }
     if (s_mode && !s_hold && s_pending_mode < 0 && now - s_act_us > (int64_t)PB_IDLE_MS * 1000) { // 闲 120s:回屏保
         demo_stream_msg_clear();          // 爵爷 2026-11-24 令:进屏保即清台词卡,全屏文字页与历史不动
-        s_pending_mode = 0;
+        s_pending_mode = 0; s_pending_faded = false; s_pending_retry = 0;
     }
     // 待机闲 20s 降背光省电(爵爷 2026-11-25 令);屏保首帧 fade-in 毕即降。
     // s_hold(对话/文字页)期间不降:对话中屏是人盯着看的。
