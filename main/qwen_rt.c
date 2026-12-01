@@ -825,12 +825,15 @@ static void qw_task(void *arg) {
             if ((unsigned char)*p >= 0x20) esc[eo++] = *p;
         }
         esc[eo] = 0;
+        char qvb[48];
+        const char *qv = (prov_get("qvoice", qvb, sizeof(qvb)) > 0 && qvb[0]) ? qvb : QW_VOICE;
         int sl = snprintf(txbuf, QW_TXBUF_CAP, "{\"type\":\"session.update\",\"session\":{"
             "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
             "\"input_audio_format\":\"pcm\",\"output_audio_format\":\"pcm\","
             "\"instructions\":\"%s\","
             "\"turn_detection\":null}}",   // PTT:null=手动 commit 模式(百晓道人调研 2026-11-26:官方原生 push-to-talk,仅首发音频前可设)
-            QW_VOICE, esc);
+            qv, esc);
+        ESP_LOGI(TAG, "session.update voice=%s", qv);
         if (sl >= QW_TXBUF_CAP) { failmsg = "配置帧溢出"; goto out; }
         if (ws_send_text(tls, txbuf) != 0) { failmsg = "配置发送失败"; goto out; }
         memset(&s_rs, 0, sizeof(s_rs));

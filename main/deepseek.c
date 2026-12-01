@@ -297,7 +297,7 @@ static void ds_fail_text(char *m, size_t cap, const char *stage, int code, const
         (strstr(body, "nsufficient") || strstr(body, "alance") || strstr(body, "uota")))
         key_bad = true;                        // 欠费特征:服务端错误文案里的余额/配额字样
     if (key_bad)      why = "key不管用了,检查是不是欠费或失效";
-    else if (code < 0) why = "连不上服务器,检查网络";
+    else if (code < 0) why = "连不上服务器,检查网络或 key";
     else if (code >= 500) why = "服务开小差,稍后再试";
     if (why) snprintf(m, cap, "%s:%s", stage, why);
     else      snprintf(m, cap, "%s出错了(%d),稍后再试", stage, code);
@@ -1041,11 +1041,13 @@ static int ds_chat(esp_http_client_handle_t *ph, const char *user, char *resp, b
 static int ds_tts_start(esp_http_client_handle_t *ph, const char *reply, esp_http_client_handle_t *out) {
     char esc[DS_TEXT_CAP * 2];
     char body[DS_TEXT_CAP * 2 + 96];
+    char dvb[48];
+    const char *dv = (prov_get("dvoice", dvb, sizeof(dvb)) > 0 && dvb[0]) ? dvb : CONFIG_DEEPSEEK_VOICE;
     json_escape(reply, esc, sizeof(esc));
     int n = snprintf(body, sizeof(body),
         "{\"text\":\"%s\",\"voice_id\":\"%s\",\"format\":\"pcm\",\"filter_markdown\":true}",
-        esc, CONFIG_DEEPSEEK_VOICE);
-    ESP_LOGI(TAG, "tts text head: %.60s", reply);
+        esc, dv);
+    ESP_LOGI(TAG, "tts voice=%s text head: %.60s", dv, reply);
     esp_http_client_handle_t h = http_open(ph, DS_URL_TTS, "application/json", n, 60000);
     if (!h) return -1;
     if (http_write_all(h, body, (size_t)n)) { http_abort(h); return -1; }
