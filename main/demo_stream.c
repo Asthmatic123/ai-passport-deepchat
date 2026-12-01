@@ -40,6 +40,7 @@ static lv_obj_t *s_scr;
 static TaskHandle_t s_task;
 static volatile bool s_run;
 static volatile bool s_wifi_ok;
+static volatile bool s_wifi_ever;              // 曾连上过:开机联网宽限只给「从未连上」的前 30s(v1.1.4)
 static esp_netif_t *s_netif;
 static esp_event_handler_instance_t s_ev_wifi, s_ev_ip;
 // 底部 UI 控件
@@ -462,6 +463,7 @@ static void on_got_ip(void *a, esp_event_base_t b, int32_t id, void *d) {
     ip_event_got_ip_t *e = d;
     ESP_LOGI("stream", "IP: " IPSTR, IP2STR(&e->ip_info.ip));
     s_wifi_ok = true;
+    s_wifi_ever = true;
     stream_video_wifi_up(true);
     // WiFi 通即后台守护监听:PC 随时可接入抢占(不可手动退出)
     { extern bool prov_stream_on(void);
@@ -959,6 +961,21 @@ static void ds_page_exit(void) {
     free(s_page_doc); s_page_doc = NULL;
 }
 
+// 起录失败原因细分(2026-12-01 爵士令):wifi/key/忙/内存分开报,不再一律「内存不足」。
+// 卡上红字(kind=3)只在无轮次时写:s_msg 在轮次在途是用户原话/答话,覆写即吃字;
+// 忙态只走 kind=0 状态行,卡面继续显示「识别中/思考中」本身就是她在忙的明证。
+static void rec_fail_notify(const char *why, bool in_turn) {
+    demo_stream_ds_notify(0, why);
+    if (!in_turn) demo_stream_ds_notify(3, why);
+}
+
+// v1.1.4 开机联网提示时机(爵爷令):开机 30s 内且从未连上=还在连,给「正在联网」;
+// 连上过又掉线、或超 30s 仍无=真没联网,才指路去配 WiFi。
+static const char *wifi_fail_text(void) {
+    return (!s_wifi_ever && esp_timer_get_time() < 30000000LL)
+         ? "正在联网,稍等几秒" : "没联网,先进设定页配WiFi";
+}
+
 // DeepSeek 轮次(爵爷 2026-11-19 案)占 OK 短按:开录/停录上云;
 // MOSS realtime 原路保留,改走 OK 长按。
 void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
@@ -979,19 +996,34 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
         if (stream_video_active()) { stream_video_exit(); demo_playback_restore(); }
         int free_before = (int)heap_caps_get_free_size(MALLOC_CAP_8BIT);
         bool rec = false;
-        if (qw_ready() || qw_busy()) {
+        const char *why = NULL;
+        bool in_turn = false;
+        if (!s_wifi_ok) {
+            why = wifi_fail_text();
+        } else if (qw_ready() || qw_busy()) {
             if (!qw_busy() && ds_state() == DS_IDLE) qw_open();
-            if (qw_state() == QW_CONNECTING || qw_state() == QW_ACTIVE) { qw_hold(true); rec = true; }
+            const qw_state_t qs = qw_state();
+            if (qs == QW_CONNECTING || qs == QW_ACTIVE) { qw_hold(true); rec = true; }
+            else if (qs == QW_CLOSING) why = "连接还在收尾,两秒后再按";
+            else if (ds_state() != DS_IDLE) { why = "上一句还没说完,稍等"; in_turn = true; }
+            else why = "内存不足,先退出推流再长按";
+        } else if (!ds_ready()) {
+            why = "没填key,进设定页填了才能聊";
         } else {
             if (ds_state() == DS_PLAY) { ds_turn_abort(); s_asr_got = false; }
             else if (ds_state() == DS_IDLE) s_asr_got = false;
             ds_turn_start();
             rec = (ds_state() == DS_REC);       // 起录失败(堆不足)时不得锁键,否则短按全被吞
+            if (!rec) {
+                if (ds_state() != DS_IDLE) { why = "她正想着呢,说完再按"; in_turn = true; }
+                else why = "内存不足,先退出推流再长按";
+            }
         }
         s_mic_held = rec; s_icon_pressed = rec;
         ui_refresh_status();
-        ESP_LOGI("stream", "global long-OK rec=%d free=%d", (int)rec, free_before);
-        if (!rec) demo_stream_ds_notify(0, "内存不足,先退出推流再长按");
+        ESP_LOGI("stream", "global long-OK rec=%d free=%d why=%s",
+                 (int)rec, free_before, why ? why : "-");
+        if (why) rec_fail_notify(why, in_turn);
         return;
     }
 
@@ -1037,14 +1069,14 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
             if (ev == BSP_BTN_PRESS) {
                 if (!qw_busy()) {
                     if (ds_state() == DS_IDLE) qw_open();   // DS 在轮次中则不理(互斥)
-                    else demo_stream_ds_notify(0, "DeepSeek轮次中,稍等");
+                    else demo_stream_ds_notify(0, "上一句还没说完,稍等");
                 }
                 const qw_state_t qs = qw_state();
                 if (qs == QW_CONNECTING || qs == QW_ACTIVE) {
                     qw_hold(true);
                     s_icon_pressed = true;
                 } else if (qs == QW_CLOSING && s_msg_from != 2) {
-                    demo_stream_ds_notify(3, "连接关闭中，请重试");
+                    demo_stream_ds_notify(3, "连接还在收尾,两秒后再按");
                 }
             } else if (ev == BSP_BTN_RELEASE) {
                 qw_hold(false);
@@ -1059,8 +1091,17 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
             // s_asr_got 亦只在真要起录时清:THINK 清它会让屏上先闪「识别中」再跳「请稍等」。
             if (ds_state() == DS_PLAY) { ds_turn_abort(); s_asr_got = false; }
             else if (ds_state() == DS_IDLE) s_asr_got = false;
-            ds_turn_start();
-            s_mic_held = (ds_state() == DS_REC);            // 真起录才锁键
+            // 起录失败原因细分(2026-12-01):先中断旧播报(上面已做),再按真实原因提示
+            if (!s_wifi_ok) {
+                rec_fail_notify(wifi_fail_text(), false);
+            } else if (!ds_ready()) {
+                rec_fail_notify("没填key,进设定页填了才能聊", false);
+            } else {
+                ds_turn_start();
+                s_mic_held = (ds_state() == DS_REC);            // 真起录才锁键
+                if (!s_mic_held && ds_state() == DS_IDLE)
+                    rec_fail_notify("内存不足,先退出推流再长按", false);
+            }
         }
         if (ev == BSP_BTN_RELEASE) {
             s_icon_pressed = false; s_mic_held = false;

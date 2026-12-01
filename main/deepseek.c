@@ -241,6 +241,22 @@ static void fail(const char *why, StreamBufferHandle_t mine) {
     turn_end(why, mine);
 }
 
+// 2026-12-01 爵士令:HTTP 码译人话。401/402/403 与欠费特征(响应体 Insufficient/Balance/Quota)=key 失效或欠费;
+// 负码=连不上;5xx=服务开小差;余码留码备查。前缀「识别/对话/播报」标阶段,与卡上六态一致。
+// body 仅 ASR/chat 非 200 时有料(TTS 不回传),无料传 NULL。
+static void ds_fail_text(char *m, size_t cap, const char *stage, int code, const char *body) {
+    const char *why = NULL;
+    bool key_bad = (code == 401 || code == 402 || code == 403);
+    if (!key_bad && code != 200 && body &&          // 只查错误体:200 的正文可能含用户原话
+        (strstr(body, "nsufficient") || strstr(body, "alance") || strstr(body, "uota")))
+        key_bad = true;                        // 欠费特征:服务端错误文案里的余额/配额字样
+    if (key_bad)      why = "key不管用了,检查是不是欠费或失效";
+    else if (code < 0) why = "连不上服务器,检查网络";
+    else if (code >= 500) why = "服务开小差,稍后再试";
+    if (why) snprintf(m, cap, "%s:%s", stage, why);
+    else      snprintf(m, cap, "%s出错了(%d),稍后再试", stage, code);
+}
+
 ds_state_t ds_state(void) { return s_state; }
 
 bool ds_ready(void) {
@@ -316,7 +332,12 @@ size_t ds_play_drain(uint8_t *dst, size_t cap) {
 
 
 void ds_turn_start(void) {
-    if (!ds_ready()) { demo_stream_ds_notify(0, "DeepSeek未配置key"); return; }
+    if (!ds_ready()) {
+        // 2026-12-01 爵士令:人话上卡标红;此时 IDLE,写 s_msg 安全
+        demo_stream_ds_notify(0, "没填key,进设定页填了才能聊");
+        demo_stream_ds_notify(3, "没填key,进设定页填了才能聊");
+        return;
+    }
     lock();
     if (s_state != DS_IDLE) {
         int st = (int)s_state;
@@ -335,7 +356,9 @@ void ds_turn_start(void) {
             // THINK 不可强清:旧 ds_task 还握着 TLS 与请求体,强起会出现两个任务争音频与历史缓冲。
             unlock();
             ESP_LOGW(TAG, "turn_start busy state=%d (THINK,不可强清)", st);
-            demo_stream_ds_notify(0, "上一轮还在处理,请稍等");
+            // 2026-12-01 爵士令:人话。kind=0 only——s_msg 此刻是用户原话,覆写即吃字;
+            // 卡面「识别中/思考中」本身已是她在忙的明证。
+            demo_stream_ds_notify(0, "她正想着呢,说完再按");
             return;
         }
     }
@@ -992,13 +1015,18 @@ static void ds_task(void *arg) {
         unsigned b_ = (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
         ESP_LOGI(TAG, "guard free=%u maxblk=%u need=%d %s", f_, b_, DS_HEAP_GUARD,
                  f_ < DS_HEAP_GUARD ? "FAIL" : "PASS");
-        if (f_ < DS_HEAP_GUARD) { fail("内存不足(堆)", my_play); goto out; }
+        // v1.1.4 开机内存窗(爵爷令):开机头 30s 堆未回稳,护栏必败——提示分清「刚启动」与真不足
+        if (f_ < DS_HEAP_GUARD) {
+            fail(esp_timer_get_time() < 30000000LL ? "内存不足(堆),设备刚启动稍等再试" : "内存不足(堆)",
+                 my_play);
+            goto out;
+        }
     }
     // ASR
     int code = ds_asr(&hc, resp, rd);
     if (s_abort) goto done;
     if (code != 200 || !json_get_str(resp, "text", user, DS_TEXT_CAP)) {
-        char m[48]; snprintf(m, sizeof(m), "识别失败(%d)", code);
+        char m[128]; ds_fail_text(m, sizeof(m), "识别", code, resp);
         fail(m, my_play); goto out;
     }
     // 延时埋点:识别完(seg_asr 终点)
@@ -1030,7 +1058,7 @@ static void ds_task(void *arg) {
     if (s_abort) goto done;
     demo_stream_ds_heap(false);              // 回包到手:画布回来,答话即上屏
     if (code != 200 || !resp[0]) {           // resp 现已是反转义后的正文,无须再取 content
-        char m[48]; snprintf(m, sizeof(m), "对话失败(%d)", code);
+        char m[128]; ds_fail_text(m, sizeof(m), "对话", code, resp);
         fail(m, my_play); goto out;
     }
     // 2026-11-24 修:重写流式提取时漏了把正文搬进 reply(旧版这步是 json_get_str(...,"content",reply,...)),
@@ -1053,7 +1081,7 @@ static void ds_task(void *arg) {
     demo_stream_ds_heap(false);              // 握手完即归还:随后 PLAY 换图标重绘须有画布
     ESP_LOGI(TAG, "tts resp code=%d free=%u", code, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
     if (code != 200) {
-        char m[48]; snprintf(m, sizeof(m), "合成失败(%d)", code);
+        char m[128]; ds_fail_text(m, sizeof(m), "播报", code, NULL);
         fail(m, my_play); goto out;
     }
     lock();
