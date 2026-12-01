@@ -96,37 +96,41 @@ void prov_news_set(bool on) { prov_put("news", on ? "1" : "0"); }
 // 收百炼 3.1 TTS 中文系音色(英文-only 与小语种音色略,设备中文场景用不上)。
 static const char DS_VOICE_SPEC[] =
     "|默认(stella);stella|海星·女声;tide|暗潮·男声";
+// 前 10 项=精选(爵爷 2026-12-01 定,男女 4:6),其余收 <optgroup label="更多音色">。
 static const char QW_VOICE_SPEC[] =
     "|默认(longanqian);"
-    "longanqian_v3.1|晴心·官方默认;longanlingxin_v3.1|龙安灵心;xunanchuan_v3.1|许南川;"
+    "qiaoxiaojiao_v3.1|乔小娇;yunhuanhuan_v3.1|云欢欢;wenhuaiqing_v3.1|温怀清;"
+    "xunanchuan_v3.1|许南川;anmingyuan_v3.1|安明远;longlaotie_v3.1|龙老铁;"
+    "longnan_v3.1|龙楠;longze_v3.1|龙泽;libai_v3.1|李白;"
+    "longanqian_v3.1|晴心·官方默认;longanlingxin_v3.1|龙安灵心;"
     "longanhuan_v3.1|龙安欢;longanfengyue_v3.1|龙安风悦;"
-    "yuxiaoyun_v3.1|于小云;qiaoxiaojiao_v3.1|乔小娇;xiaxiaochen_v3.1|夏小晨;"
-    "anmingyuan_v3.1|安明远;wenhuaiqing_v3.1|温怀清;anxiaolan_v3.1|安小岚;"
-    "xieshurou_v3.1|谢舒柔;baiqinglan_v3.1|白清岚;xuyuyuan_v3.1|许玉远;"
-    "anruorou_v3.1|安若柔;wenhuaizhi_v3.1|闻怀之;xiaoxingzhi_v3.1|萧行之;"
-    "guyunshu_v3.1|顾云舒;huozhuoshi_v3.1|霍拙石;yeqinghe_v3.1|叶清禾;"
-    "yunhuanhuan_v3.1|云欢欢;xuxiaoqiao_v3.1|徐小俏;baianran_v3.1|白安然;"
+    "yuxiaoyun_v3.1|于小云;xiaxiaochen_v3.1|夏小晨;"
+    "anxiaolan_v3.1|安小岚;xieshurou_v3.1|谢舒柔;baiqinglan_v3.1|白清岚;"
+    "xuyuyuan_v3.1|许玉远;anruorou_v3.1|安若柔;wenhuaizhi_v3.1|闻怀之;"
+    "xiaoxingzhi_v3.1|萧行之;guyunshu_v3.1|顾云舒;huozhuoshi_v3.1|霍拙石;yeqinghe_v3.1|叶清禾;"
+    "xuxiaoqiao_v3.1|徐小俏;baianran_v3.1|白安然;"
     "xuyanchu_v3.1|许言初;yezhiqing_v3.1|叶知晴;andi_v3.1|安迪;"
     "anyuqing_v3.1|安语晴;linxiaoling_v3.1|林小灵;longfeifei_v3.1|龙菲菲;"
     "longjing_v3.1|龙婧;longqiang_v3.1|龙嫱;longyan_v3.1|龙颜;"
     "longxiaobai_v3.1|龙小白;longyue_v3.1|龙悦;longcheng_v3.1|龙橙;"
-    "longlaotie_v3.1|龙老铁;longshao_v3.1|龙邵;longshu_v3.1|龙书;"
-    "longze_v3.1|龙泽;longhao_v3.1|龙浩;longjin_v3.1|龙津;"
-    "longnan_v3.1|龙楠;longshuo_v3.1|龙硕;longtian_v3.1|龙天;"
+    "longshao_v3.1|龙邵;longshu_v3.1|龙书;"
+    "longhao_v3.1|龙浩;longjin_v3.1|龙津;"
+    "longshuo_v3.1|龙硕;longtian_v3.1|龙天;"
     "longxiaocheng_v3.1|龙小诚;longke_v3.1|龙可;loongbella_v3.1|Bella;"
     "longanyuanfei_v3.1|龙安元妃;longjielidou_v3.1|龙杰力豆;longanlingxi_v3.1|龙安灵希;"
     "longhuohuo_v3.1|龙火火;longyingtao_v3.1|龙应桃;longanya_v3.1|龙安雅;"
     "longwan_v3.1|龙婉;longxing_v3.1|龙星;longhua_v3.1|龙华;"
     "longhan_v3.1|龙寒;longanzhi_v3.1|龙安智;longzhe_v3.1|龙哲;"
-    "longanyang_v3.1|龙安洋;libai_v3.1|李白;longling_v3.1|龙铃;"
+    "longanyang_v3.1|龙安洋;longling_v3.1|龙铃;"
     "longniuniu_v3.1|龙牛牛;longshanshan_v3.1|龙闪闪;longpaopao_v3.1|龙泡泡;"
     "loongstella_v3.1|loongstella;longyuan_v3.1|龙媛;longmiao_v3.1|龙妙;"
     "longsanshu_v3.1|龙三叔;longanli_v3.1|龙安莉;longanwen_v3.1|龙安温;"
     "longanlang_v3.1|龙安朗;longxiaoxia_v3.1|龙小夏;longanchong_v3.1|龙安冲";
 static char s_dopt[1024], s_qopt[6144];
 
-// spec="value|label;..." → <option> 串;cur 为空选 value 空项,不在表内的现值兜底成首项防静默改音
-static int voice_opts(char *out, size_t cap, const char *spec, const char *cur) {
+// spec="value|label;..." → <option> 串;cur 为空选 value 空项,不在表内的现值兜底成首项防静默改音。
+// featured>0:前 featured 项平铺,其余包 <optgroup label="更多音色">(optgroup 内 selected 照常回显)。
+static int voice_opts(char *out, size_t cap, const char *spec, const char *cur, int featured) {
     size_t o = 0;
 #define VLEFT() (o < cap ? cap - o : 0)
     if (cur[0]) {
@@ -140,10 +144,16 @@ static int voice_opts(char *out, size_t cap, const char *spec, const char *cur) 
         if (!in && VLEFT() > 8)
             o += snprintf(out + o, VLEFT(), "<option value=\"%s\" selected>%s(当前)</option>", cur, cur);
     }
+    int idx = 0; bool grouped = false;
     for (const char *p = spec; *p && VLEFT() > 16; ) {
         const char *e = strchr(p, ';'); if (!e) e = p + strlen(p);
         const char *b = strchr(p, '|');
         if (!b || b > e) break;
+        if (featured > 0 && idx == featured && !grouped) {
+            int w = snprintf(out + o, VLEFT(), "<optgroup label=\"更多音色\">");
+            if (w < 0 || (size_t)w >= VLEFT()) break;
+            o += (size_t)w; grouped = true;
+        }
         size_t vl = (size_t)(b - p);
         bool sel = cur[0] ? (vl == strlen(cur) && !strncmp(p, cur, vl)) : (vl == 0);
         int w = snprintf(out + o, VLEFT(), "<option value=\"%.*s\"%s>", (int)vl, p, sel ? " selected" : "");
@@ -153,8 +163,10 @@ static int voice_opts(char *out, size_t cap, const char *spec, const char *cur) 
         w = snprintf(out + o, VLEFT(), "</option>");
         if (w < 0 || (size_t)w >= VLEFT()) break;
         o += (size_t)w;
+        idx++;
         p = (*e == ';') ? e + 1 : e;
     }
+    if (grouped && VLEFT() > 12) o += snprintf(out + o, VLEFT(), "</optgroup>");
     return (int)o;
 #undef VLEFT
 }
@@ -345,8 +357,8 @@ static esp_err_t h_root(httpd_req_t *r) {
     // ②b 音色下拉回填:NVS 值选中,空=默认项
     { char dv[48] = "", qv[48] = "";
       prov_get("dvoice", dv, sizeof(dv)); prov_get("qvoice", qv, sizeof(qv));
-      voice_opts(s_dopt, sizeof(s_dopt), DS_VOICE_SPEC, dv);
-      voice_opts(s_qopt, sizeof(s_qopt), QW_VOICE_SPEC, qv); }
+      voice_opts(s_dopt, sizeof(s_dopt), DS_VOICE_SPEC, dv, 0);
+      voice_opts(s_qopt, sizeof(s_qopt), QW_VOICE_SPEC, qv, 10); }
     // ③ 分段发送:@LINKMODE@→@NEWS@→@STRM@→@DVOICEOPTS@→@QVOICEOPTS@→@PERSONA@ 依序替换(表驱动,免嵌套地狱)
     struct { const char *mark; const char *val; } subs[] = {
         { "@LINKMODE@", lm }, { "@NEWS@", nw }, { "@STRM@", sm },
