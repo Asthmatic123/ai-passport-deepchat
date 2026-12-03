@@ -10,6 +10,7 @@ idf_component_register(
          "demo_stream.c"
          "stream_video.c"
          "deepseek.c"
+         "news_rss.c"
          "qwen_rt.c"
          "demo_button.c"
          "demo_audio.c"

@@ -172,6 +172,8 @@ static void check_voltage(int mv, int expected) {
     assert(reads - before == CONFIG_ADC_BUTTON_SAMPLE_TIMES);
 }
 int main(void) {
+    _Static_assert(BSP_BTN_LONG_PRESS_MS == 300, "item71 long threshold");
+    _Static_assert(BSP_BTN_LONG_PRESS_MS > BSP_BTN_SHORT_PRESS_MS, "long must exceed short click window");
     for (int i = 1; i <= BSP_BTN_COUNT; ++i) {
         reset_faults(); fail_create = i;
         assert(bsp_button_init(event_cb, &events) != ESP_OK); retry_success();

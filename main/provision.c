@@ -8,13 +8,16 @@
 #include "esp_netif.h"
 #include "demo_radio.h"
 #include "deepseek.h"     // ds_state():对话中不扫(约定:对话中 /scan 返 409)
+#include "qwen_rt.h"      // qw_busy():实时语音 TLS/音频窗口同须避让
 #include "esp_http_server.h"
 #include "nvs.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "lvgl.h"
 #include "bsp_display.h"
 #include "demo.h"
 #include "pb_qr.h"
+#include "sf_chain.h"     // item84:MiMo 音色白名单
 
 static const char *TAG = "prov";
 #define PROV_SSID   "AI Passport"
@@ -25,15 +28,28 @@ static httpd_handle_t s_srv;
 static lv_obj_t *s_scr;
 static lv_obj_t *s_prev_scr;
 static lv_obj_t *s_img[2];
+static lv_obj_t *s_qr;          // item93 LAN 页:lv_qrcode 动态码
+static char s_lan_ip[16];       // STA IP 串,LAN 页 QR 内容与手输小字共用
 static lv_image_dsc_t s_dsc[2];
 static uint8_t *s_px[2];
 
 // 配网期一次性池:body/v/JSON/AP 列表只在配网页活着时才占堆,常态归零还给 DS 的 TLS。
 // 此前四者 9,128B 常驻 .bss;C3 无 PSRAM,静态与堆同一块 DRAM,自检 TLS 就缺这口。
-#define P_BODY   4096
-#define P_VAL    1024
-#define P_JSON   1800
+// v1.4.1 瘦身(爵爷批):P_BODY 4096→2048、P_VAL 1024→512、P_JSON 1800→1024,AP 缓存不动。
+// 最坏用量核对:P_VAL 512 下单字段解码上限 511B;POST body 最坏 ~4,596B(人设全 '&' 编码 1,533B
+// +新闻提示词 1,533B+其余字段)>2,048B 会截,form_get 按字段边界+UTF-8 不劈字,截断字段按「无该字段」处理,
+// 与旧版 4,096B 池的截断语义一致(钳制,非溢出)。textarea 回填最坏 511×5(&amp;)+38B 标签≈2,593B>P_BODY,
+// 转义循环 P_BODY-16 护栏截断安全。scan JSON 单条 ~51B+SSID≤32B,P_JSON 1024 约容 18 个 AP,超出者截舍。
+#define P_BODY   3072   // item92:2048→3072,多 key 场景留量;池增量 1KB,PROV_START_MIN_FREE 40KB 仍宽裕
+#define P_VAL    512
+#define P_JSON   1024
 #define AP_CACHE_N 24
+// item74 追加修:SoftAP 启动不能与开机自检/对话 TLS 堆峰并发。2026-12-02 实测并发时
+// pool 后仅 free=11.3KB/maxblk=7.6KB,WiFi beacon alloc fail 后 hostap_attach Load access fault。
+// 门槛按「pool 分配前」空闲账:正常开机后 free≈70KB/maxblk≥32KB,远低于此即先等。
+#define PROV_START_MIN_FREE    16384U   // r40:固件增长后 idle 稳态 ~22KB,40KB/20KB 是旧 70KB 时代值,
+#define PROV_START_MIN_MAXBLK   8192U   // 恒 abort→AP 永不广播。门槛只拦必败,各阶段自带兜底
+#define PROV_START_WAIT_MS     20000
 static char *s_pool, *s_body, *s_v, *s_out;
 static wifi_ap_record_t *s_ap_rec;
 static uint16_t s_ap_n;
@@ -47,6 +63,17 @@ int prov_get(const char *key, char *buf, size_t cap) {
     if (nvs_open(PROV_NS, NVS_READONLY, &h) != ESP_OK) return -1;
     size_t len = cap;
     esp_err_t e = nvs_get_str(h, key, buf, &len);
+    nvs_close(h);
+    return (e == ESP_OK) ? (int)len : -1;
+}
+
+// item92:只取长度不落缓冲(nvs_get_str NULL 查询),判「已存」不受值长限制——
+// 长 key(>95B)用 prov_get+小缓冲会 INVALID_LENGTH 误判未存。
+static int prov_size(const char *key) {
+    nvs_handle_t h;
+    if (nvs_open(PROV_NS, NVS_READONLY, &h) != ESP_OK) return -1;
+    size_t len = 0;
+    esp_err_t e = nvs_get_str(h, key, NULL, &len);
     nvs_close(h);
     return (e == ESP_OK) ? (int)len : -1;
 }
@@ -75,10 +102,12 @@ bool prov_stream_on(void) {
 }
 
 int prov_linkmode(void) {
-    char v[8] = "";
-    if (prov_get("linkmode", v, sizeof(v)) <= 0) return 1;
-    if (!strcmp(v, "qwen")) return 2;
-    if (!strcmp(v, "auto")) return 0;
+    // 爵爷令 2026-12-03:千问全链暂停——恒 1(仅 DS/分步),qw_ready 恒 false,qw_open 不会走。
+    // 恢复时去掉本行、放开下面四行即可。
+    // char v[8] = "";
+    // if (prov_get("linkmode", v, sizeof(v)) <= 0) return 1;
+    // if (!strcmp(v, "qwen")) return 2;
+    // if (!strcmp(v, "auto")) return 0;
     return 1;
 }
 
@@ -91,46 +120,48 @@ bool prov_news_on(void) {
 // 主界面第六图标(2026-12-02):与配网页 checkbox 同写 NVS "news",即时生效不需重启。
 void prov_news_set(bool on) { prov_put("news", on ? "1" : "0"); }
 
-// ── 音色下拉(2026-12-01):NVS dvoice/qvoice,空=回落编译默认(CONFIG_DEEPSEEK_VOICE/QW_VOICE)。
-// DS 官方仅 stella/tide(api-docs.deepseek.com);Qwen=qwen-audio-3.1-realtime 系统音色,
-// 收百炼 3.1 TTS 中文系音色(英文-only 与小语种音色略,设备中文场景用不上)。
-static const char DS_VOICE_SPEC[] =
-    "|默认(stella);stella|海星·女声;tide|暗潮·男声";
-// 前 10 项=精选(爵爷 2026-12-01 定,男女 4:6),其余收 <optgroup label="更多音色">。
-static const char QW_VOICE_SPEC[] =
-    "|默认(longanqian);"
-    "qiaoxiaojiao_v3.1|乔小娇;yunhuanhuan_v3.1|云欢欢;wenhuaiqing_v3.1|温怀清;"
-    "xunanchuan_v3.1|许南川;anmingyuan_v3.1|安明远;longlaotie_v3.1|龙老铁;"
-    "longnan_v3.1|龙楠;longze_v3.1|龙泽;libai_v3.1|李白;"
-    "longanqian_v3.1|晴心·官方默认;longanlingxin_v3.1|龙安灵心;"
-    "longanhuan_v3.1|龙安欢;longanfengyue_v3.1|龙安风悦;"
-    "yuxiaoyun_v3.1|于小云;xiaxiaochen_v3.1|夏小晨;"
-    "anxiaolan_v3.1|安小岚;xieshurou_v3.1|谢舒柔;baiqinglan_v3.1|白清岚;"
-    "xuyuyuan_v3.1|许玉远;anruorou_v3.1|安若柔;wenhuaizhi_v3.1|闻怀之;"
-    "xiaoxingzhi_v3.1|萧行之;guyunshu_v3.1|顾云舒;huozhuoshi_v3.1|霍拙石;yeqinghe_v3.1|叶清禾;"
-    "xuxiaoqiao_v3.1|徐小俏;baianran_v3.1|白安然;"
-    "xuyanchu_v3.1|许言初;yezhiqing_v3.1|叶知晴;andi_v3.1|安迪;"
-    "anyuqing_v3.1|安语晴;linxiaoling_v3.1|林小灵;longfeifei_v3.1|龙菲菲;"
-    "longjing_v3.1|龙婧;longqiang_v3.1|龙嫱;longyan_v3.1|龙颜;"
-    "longxiaobai_v3.1|龙小白;longyue_v3.1|龙悦;longcheng_v3.1|龙橙;"
-    "longshao_v3.1|龙邵;longshu_v3.1|龙书;"
-    "longhao_v3.1|龙浩;longjin_v3.1|龙津;"
-    "longshuo_v3.1|龙硕;longtian_v3.1|龙天;"
-    "longxiaocheng_v3.1|龙小诚;longke_v3.1|龙可;loongbella_v3.1|Bella;"
-    "longanyuanfei_v3.1|龙安元妃;longjielidou_v3.1|龙杰力豆;longanlingxi_v3.1|龙安灵希;"
-    "longhuohuo_v3.1|龙火火;longyingtao_v3.1|龙应桃;longanya_v3.1|龙安雅;"
-    "longwan_v3.1|龙婉;longxing_v3.1|龙星;longhua_v3.1|龙华;"
-    "longhan_v3.1|龙寒;longanzhi_v3.1|龙安智;longzhe_v3.1|龙哲;"
-    "longanyang_v3.1|龙安洋;longling_v3.1|龙铃;"
-    "longniuniu_v3.1|龙牛牛;longshanshan_v3.1|龙闪闪;longpaopao_v3.1|龙泡泡;"
-    "loongstella_v3.1|loongstella;longyuan_v3.1|龙媛;longmiao_v3.1|龙妙;"
-    "longsanshu_v3.1|龙三叔;longanli_v3.1|龙安莉;longanwen_v3.1|龙安温;"
-    "longanlang_v3.1|龙安朗;longxiaoxia_v3.1|龙小夏;longanchong_v3.1|龙安冲";
-static char s_dopt[1024], s_qopt[6144];
+// ── v1.4 新配置(2026-12-02 设定页改版):全部 NVS,空/缺=默认 ──
+// tts      "1"/"0" 语音回复开关(默认开):"0"=DS 跳过 TTS 只显示文本;Qwen modalities 改 text。
+bool prov_tts_on(void) {
+    char v[8];
+    if (prov_get("tts", v, sizeof(v)) <= 0) return true;   // 键缺=开
+    return v[0] != '0';
+}
+void prov_tts_set(bool on) { prov_put("tts", on ? "1" : "0"); }
+
+// news_int 新闻间隔(分钟):NVS "news_int",空/非法=120,钳制 10-1440。
+int prov_news_int_min(void) {
+    char v[16];
+    if (prov_get("news_int", v, sizeof(v)) <= 0 || !v[0]) return 120;
+    int n = atoi(v);
+    if (n < 10) return 10;
+    if (n > 1440) return 1440;
+    return n;
+}
+
+// news_prompt 新闻播报自定义提示词:空=默认(返回 NULL,调用方用 ds_news_prompt 默认文案)。
+// 结果拷入调用方 buf(cap 内截断)。
+void prov_news_prompt(char *buf, size_t cap) {
+    if (!cap) return;
+    buf[0] = 0;
+    prov_get("news_prompt", buf, cap);
+}
+
+// persona_on 人设启用:"0"=用内置默认 SYS_DEFAULT,忽略 NVS persona。默认开。
+bool prov_persona_on(void) {
+    char v[8];
+    if (prov_get("persona_on", v, sizeof(v)) <= 0) return true;
+    return v[0] != '0';
+}
+
+// ── MiMo 音色下拉(item84):NVS mvoice,空=默认冰糖。
+// 两份音色均为官方预置中文女声,直接传 "voice":"冰糖"/"茉莉"。
+static const char MIMO_VOICE_SPEC[] = "|默认(冰糖);茉莉|茉莉";
+static char s_mopt[128], s_nprompt[640];   // s_nprompt:news_prompt 回填缓冲
 
 // spec="value|label;..." → <option> 串;cur 为空选 value 空项,不在表内的现值兜底成首项防静默改音。
-// featured>0:前 featured 项平铺,其余包 <optgroup label="更多音色">(optgroup 内 selected 照常回显)。
-static int voice_opts(char *out, size_t cap, const char *spec, const char *cur, int featured) {
+// v1.4.1:featured/optgroup 机制删除(Qwen 只留 6 项,无需分组;DS 本就平铺)。
+static int voice_opts(char *out, size_t cap, const char *spec, const char *cur) {
     size_t o = 0;
 #define VLEFT() (o < cap ? cap - o : 0)
     if (cur[0]) {
@@ -144,16 +175,10 @@ static int voice_opts(char *out, size_t cap, const char *spec, const char *cur, 
         if (!in && VLEFT() > 8)
             o += snprintf(out + o, VLEFT(), "<option value=\"%s\" selected>%s(当前)</option>", cur, cur);
     }
-    int idx = 0; bool grouped = false;
     for (const char *p = spec; *p && VLEFT() > 16; ) {
         const char *e = strchr(p, ';'); if (!e) e = p + strlen(p);
         const char *b = strchr(p, '|');
         if (!b || b > e) break;
-        if (featured > 0 && idx == featured && !grouped) {
-            int w = snprintf(out + o, VLEFT(), "<optgroup label=\"更多音色\">");
-            if (w < 0 || (size_t)w >= VLEFT()) break;
-            o += (size_t)w; grouped = true;
-        }
         size_t vl = (size_t)(b - p);
         bool sel = cur[0] ? (vl == strlen(cur) && !strncmp(p, cur, vl)) : (vl == 0);
         int w = snprintf(out + o, VLEFT(), "<option value=\"%.*s\"%s>", (int)vl, p, sel ? " selected" : "");
@@ -163,20 +188,17 @@ static int voice_opts(char *out, size_t cap, const char *spec, const char *cur, 
         w = snprintf(out + o, VLEFT(), "</option>");
         if (w < 0 || (size_t)w >= VLEFT()) break;
         o += (size_t)w;
-        idx++;
         p = (*e == ';') ? e + 1 : e;
     }
-    if (grouped && VLEFT() > 12) o += snprintf(out + o, VLEFT(), "</optgroup>");
     return (int)o;
 #undef VLEFT
 }
 
-static bool voice_safe(const char *v) {   // 音色进 JSON body,只收白名单字符防注入
-    size_t n = strlen(v);
-    if (!n || n > 47) return false;
-    for (const char *p = v; *p; p++)
-        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-              (*p >= '0' && *p <= '9') || *p == '.' || *p == '_' || *p == '-')) return false;
+// API key 只收可打印 ASCII:网页可百分号编码出换行,绝不能让它进 HTTP header。
+static bool api_key_safe(const char *v) {
+    if (!v[0]) return false;
+    for (const unsigned char *p = (const unsigned char *)v; *p; p++)
+        if (*p < 0x21 || *p > 0x7e) return false;
     return true;
 }
 
@@ -230,9 +252,20 @@ static const char PAGE[] =
 "textarea{min-height:300px;resize:vertical}"
 "input:focus,textarea:focus,select:focus{outline:2px solid #FACC15;outline-offset:1px;border-color:#FACC15}"
 "label{display:block;margin:14px 0 4px;color:#c9c9d4}"
+".chk-row{display:flex;align-items:center;gap:8px;margin:10px 0}"
+".chk-row input{width:auto;flex:none}"
+".chk-row label{display:block;flex:1;margin:0;color:#c9c9d4;font-size:15px;line-height:1.5}"   // v1.4.2 对齐根修:flex+center 让勾选框对标签块垂直居中,label 占满余宽
+".chk-row .chk-hint{color:#888;font-size:13px}"
+".kr{margin:10px 0}.req{font-size:13px;color:#888}.reqneed{color:#ff6b6b}"
+"a{color:#FACC15}"
+"input.ok{border-color:#3ddc84;box-shadow:0 0 0 1px #3ddc84}"
+"input.bad{border-color:#ff6b6b;box-shadow:0 0 0 1px #ff6b6b}"
+".off{opacity:.45}"
 "</style>"
 "<body style='font-family:sans-serif;background:#111;color:#eee;padding:18px'>"
-"<h2>AI Passport 配置</h2><form method=POST action=/save onsubmit='return chkSsid()'>"
+"<h2>AI Passport 配置</h2>"
+"<button form=sf style='padding:10px 22px;margin:6px 0'>保存并重启</button><br>"
+"<form id=sf method=POST action=/save onsubmit='return chkSsid()&&noPd()'>"
 "Wi-Fi 名<br>"
 "<select id=wsel style='width:95%;padding:10px;background:#20202a;color:#eee;"
 "border:1px solid #3a3a44;border-radius:8px;font-size:16px'>"
@@ -245,41 +278,69 @@ static const char PAGE[] =
 "<span id=wstat style='color:#888;margin-left:8px'>重扫会短暂断开热点连接，失败请刷新页面重连</span>"
 "<span id=ssiderr style='display:none;color:#ff6b6b'>请填写 Wi-Fi 名</span><br><br>"
 "密码<br><input name=pass type=password style='width:95%'><br><br>"
-"<label>语音链路（选谁开机只起谁，互不抢内存）</label>"
+"<label>云端 API</label>"
 "<select name=linkmode id=linkmode style='width:95%;padding:10px;"
 "background:#fff;color:#111;border:2px solid #111;border-radius:8px;font-weight:600'>"
-"<option value='ds'>DeepSeek 按住说话</option>"
-"<option value='qwen'>Qwen 实时语音</option>"
-"<option value='auto'>自动</option>"
+// 爵爷令 2026-12-03:千问全链暂停,选项注释;恢复时去注释。
+// "<option value='qwen'>Qwen 全家桶（初始 1M 免费额度）</option>"
+"<option value='split'>分步自选：ASR / LLM / TTS</option>"
 "</select><br>"
-"<label style='display:inline'><input type=checkbox name=news value=1 style='width:auto;margin:0 6px 0 0'@NEWS@>"
-"定时新闻播报（每 10 分钟一句，走 DeepSeek 网搜；按键/对话中自动跳过）</label><br>"
-"<script>document.getElementById('linkmode').value='@LINKMODE@';"
-"</script><br>"
-"DeepSeek Key<br><input name=key placeholder='sk-...' style='width:95%'><br>"
-"Qwen Key（可空，配了走实时语音）<br><input name=qkey placeholder='sk-...' style='width:95%'><br>"
-"DeepSeek 音色<br><select name=dvoice style='width:95%'>@DVOICEOPTS@</select><br>"
-"Qwen 音色<br><select name=qvoice style='width:95%'>@QVOICEOPTS@</select><br>"
-"<div style='background:#1b1b24;border-left:3px solid #FACC15;padding:10px 12px;border-radius:6px;"
-"margin:10px 0;font-size:15px;line-height:1.6'>"
-"<b style='color:#FACC15'>Key 只需填一次，之后开机自动使用。</b><br>还没有 Key？按下面五步来："
-"<ol style='padding-left:20px;margin:8px 0'>"
-"<li><b>切回家里的 WiFi，或打开手机流量。</b><br>"
-"<span style='color:#aaa'>连着 AI Passport 热点时没有外网，打不开下面两个网站。</span></li>"
-"<li><b>DeepSeek：打开 <a href='https://platform.deepseek.com' target='_blank' rel='noopener' style='color:#FACC15'>"
-"platform.deepseek.com</a>；Qwen：打开 <a href='https://www.qianwenai.com' target='_blank' rel='noopener' style='color:#FACC15'>"
-"千问云 qianwenai.com</a>。登录。</b><br><span style='color:#aaa'>新标签打开，本页不会关。</span></li>"
-"<li><b>进「API keys」页，点「创建」，复制新 Key。</b><br>"
-"<span style='color:#aaa'>形如 sk-... 的一长串，别复制错。</span></li>"
-"<li><b>切回 AI Passport 热点，重新扫码或重开 192.168.4.1 回到本页。</b><br>"
-"<span style='color:#aaa'>切走 WiFi 后本页会断开，属正常，重连即可。</span></li>"
-"<li><b>把 Key 粘贴到上面对应输入框。</b></li></ol></div><br>"
-"<label>人设提示词（留空=默认大肥鱼；改这里等于换角色）</label>"
+"<label>语音识别 ASR</label>"
+"<select name=aprov id=aprov style='width:95%'>"
+"<option value='sf'>默认-免费-硅基流动 XingChenASR-V3.2</option>"
+"<option value='ds'>低价-deepseek-api</option></select>"
+"<label>语言模型 LLM</label>"
+"<select name=lprov id=lprov style='width:95%'>"
+"<option value='sf'>默认-免费-硅基流动 Xing4.1-Preview &gt; Xing4.0-29B &gt; Qwen3-8B</option>"
+"<option value='mb'>面壁 MiniCPM-V-4.7</option>"
+"<option value='sn'>商汤 SenseNova 6.8-flash-lite</option>"
+"<option value='ds'>低价-deepseek-v4.1flash</option>"
+"<option value='lan'>局域网 openai 兼容（magpie/ollama，模型建议关闭思考）</option></select>"
+"<label>语音合成 TTS</label>"
+"<select name=tts id=tts style='width:95%'>"
+"<option value='1'>默认-免费-mimov2.5tts</option>"
+"<option value='0'>关闭（只显示文字）</option></select>"
+"<label>MIMO 音色</label>"
+"<select name=mvoice id=mvoice style='width:95%'>@MVOICEOPTS@</select>"
+"<label>模型 Key</label>"
+// 爵爷令 2026-12-03:千问全链暂停——Qwen Key 框隐藏(display:none),保留 DOM 供 JS g('k_qkey')/@K_QKEY@ 不崩
+"<div class=kr style='display:none'>Qwen Key <a href='https://www.qianwenai.com' target=_blank rel=noopener>千问云</a>"
+" <span id=r_qkey class=req></span><br><input name=qkey id=k_qkey placeholder='sk-...' style='width:95%'></div>"
+"<div class=kr>面壁 Key <a href='https://api.modelbest.cn' target=_blank rel=noopener>api.modelbest.cn</a>"
+" <span id=r_mbkey class=req></span><br><input name=mbkey id=k_mbkey placeholder='sk-...' style='width:95%'></div>"
+"<div class=kr>商汤 Key <a href='https://token.sensenova.cn' target=_blank rel=noopener>token.sensenova.cn</a>"
+" <span id=r_snkey class=req></span><br><input name=snkey id=k_snkey placeholder='sk-...' style='width:95%'></div>"
+"<div class=kr>MiMo Key <a href='https://api.xiaomimimo.com' target=_blank rel=noopener>xiaomimimo.com</a>"
+" <span id=r_mkey class=req></span><br><input name=mkey id=k_mkey placeholder='MiMo API Key' style='width:95%'></div>"
+"<div class=kr>硅基流动 Key <a href='https://cloud.siliconflow.cn' target=_blank rel=noopener>cloud.siliconflow.cn</a>"
+" <span id=r_skey class=req></span><br><input name=skey id=k_skey placeholder='sk-...' style='width:95%'></div>"
+"<div class=kr>DeepSeek Key <a href='https://platform.deepseek.com' target=_blank rel=noopener>platform.deepseek.com</a>"
+" <span id=r_dkey class=req></span><br><input name=key id=k_dkey placeholder='sk-...' style='width:95%'></div>"
+"<label>magpie 网关 / openai 兼容（兜底 LLM，可空）</label>"
+"地址 <span id=r_mgw_url class=req></span><br><input name=mgw_url id=k_mgw_url value='http://192.168.5.4:3425' style='width:95%'><br>"
+"Key <span id=r_mgw_key class=req></span><br><input name=mgw_key id=k_mgw_key placeholder='sk-...' style='width:95%'><br>"
+"模型 <span id=r_mgw_model class=req></span><br><input name=mgw_model id=k_mgw_model placeholder='opencode-zen-free/hy4-flash-free' style='width:95%'><br>"
+"<p style='color:#888;font-size:13px;margin:4px 0 12px'>Key 只需填一次，之后开机自动使用；"
+"key 保存后不回显（安全），绿框=已存。注册先把手机切回家里的 WiFi 或流量；"
+"连着 AI Passport 热点时没有外网。</p>"
+"<div class=chk-row><input type=checkbox name=persona_on value=1 id=ck_per@PERSONA_ON@>"
+"<label for=ck_per>启用人设提示词<span class=chk-hint>（关=用内置默认人设，不读下方文本）</span></label></div>"
+"<label>人设提示词</label>"
 "@PERSONA@"
-"<p style='color:#888;margin:4px 0 12px'>上限约 340 字（1,023 字节），超长自动截断；"
+"<p style='color:#888;margin:4px 0 12px'>上限约 170 字（511 字节），超长自动截断；"
 "想恢复出厂人设，清空后保存即可。</p>"
-"<button style='padding:10px 22px'>保存并重启</button></form>"
-"<p style='color:#888'>留空的项保持原值；人设留空=恢复默认</p>"
+// r29 爵爷令:定时播报字段暂不显示(代码保留在此,恢复时去掉注释)
+"<!-- <div class=chk-row><input type=checkbox name=news value=1 id=ck_news@NEWS@>"
+"<label for=ck_news>定时新闻播报<span class=chk-hint>（开后主界面右上角报纸按钮可点按开关播报）</span></label></div>"
+"<label>新闻播报间隔（分钟）</label>"
+"<input name=news_int type=number value=@NEWS_INT@ min=10 max=1440 style='width:95%'>"
+"<span style='color:#888;font-size:13px'>默认 120 分钟；按键/对话中自动跳过</span><br>"
+"<label>新闻播报提示词</label>"
+"<textarea name=news_prompt rows=4 placeholder='清空后保存=恢复默认' style='width:95%'>@NEWSPROMPT@</textarea>"
+"<p style='color:#888;font-size:13px;margin:4px 0 12px'>预填默认全文,直接改;不改保存=保持默认,清空保存=恢复默认。</p> -->"
+"<p style='color:#888;font-size:13px'>留空的项保持原值</p>"
+"</form>"
+"<button form=sf style='padding:10px 22px;margin-top:8px'>保存并重启</button>"
 
 "<script>"
 "function onSel(){var s=document.getElementById('wsel'),m=document.getElementById('ssidin'),"
@@ -288,7 +349,10 @@ static const char PAGE[] =
 "else{m.style.display='none';h.value=s.value;}"
 "e.style.display='none';}"
 "function chkSsid(){var v=document.getElementById('ssid').value.replace(/^\\s+|\\s+$/g,'');"
-"var e=document.getElementById('ssiderr');if(!v){e.style.display='inline';return false;}return true;}"
+"var e=document.getElementById('ssiderr');if(!v){e.style.display='inline';return false;}"
+"if(g('linkmode').value=='qwen'&&!g('k_qkey').value.replace(/^\\s+|\\s+$/g,'')){alert('Qwen Key 必填');return false;}"
+"return true;}"
+"function noPd(){var t=g('persona');if(t&&!window.PD)t.disabled=true;return true;}"
 "function renderAps(j){var sel=document.getElementById('wsel');sel.innerHTML='';"
 "var h=document.getElementById('ssid'),m=document.getElementById('ssidin');"
 "if(j.aps&&j.aps.length){for(var i=0;i<j.aps.length;i++){var a=j.aps[i];"
@@ -315,37 +379,76 @@ static const char PAGE[] =
 "document.getElementById('ssidin').addEventListener('input',function(){"
 "if(document.getElementById('wsel').value=='__OTHER__')document.getElementById('ssid').value=this.value;"
 "document.getElementById('ssiderr').style.display='none';});"
+"var KY=['qkey','mbkey','snkey','mkey','skey','dkey','mgw_url','mgw_key','mgw_model'];"
+"var SV={qkey:'@K_QKEY@',mbkey:'@K_MBKEY@',snkey:'@K_SNKEY@',mkey:'@K_MKEY@',skey:'@K_SKEY@',dkey:'@K_DKEY@',"
+"mgw_url:'@K_MGW_URL@',mgw_key:'@K_MGW_KEY@',mgw_model:'@K_MGW_MODEL@'};"
+"function g(i){return document.getElementById(i)}"
+"function upd(){var q=g('linkmode').value=='qwen',a=g('aprov').value,l=g('lprov').value,t=g('tts').value,r={};"
+"['aprov','lprov','tts','mvoice'].forEach(function(i){g(i).className=q?'off':''});"
+"if(q){r.qkey=1;}else{"
+"if(a=='sf')r.skey=1;else r.dkey=1;"
+"if(l=='sf')r.skey=1;else if(l=='mb')r.mbkey=1;else if(l=='sn')r.snkey=1;else if(l=='ds')r.dkey=1;else{r.mgw_url=1;r.mgw_key=1;r.mgw_model=1;}"
+"if(t=='1')r.mkey=1;}"
+"KY.forEach(function(i){var k=g('k_'+i),s=g('r_'+i),need=!!r[i],"
+"v=k.value.replace(/^\\s+|\\s+$/g,'');"
+"f=!!v||SV[i]=='1';"
+"if(need)s.innerHTML='<span class=reqneed>必填</span>'+(f?'·已填':'·未填');"
+"else s.textContent='无需';"
+"k.className=need?(f?'ok':'bad'):'';});}"
+"function setv(lm,ap,lp,tv,mv){var q=lm=='qwen';g('linkmode').value=q?'qwen':'split';"
+"g('aprov').value=ap;g('lprov').value=lp;g('tts').value=tv;g('mvoice').value=mv;"
+"['linkmode','aprov','lprov','tts','mvoice'].forEach(function(i){g(i).addEventListener('change',upd)});"
+"KY.forEach(function(i){g('k_'+i).addEventListener('input',upd)});upd();}"
+"setv('@LINKMODE@','@APROV@','@LPROV@','@TTSV@','@MVOICE@');"
 "loadCache();"
 "</script></body>";
 
-// 页面里 @LINKMODE@/@NEWS@/@STRM@ 处回填 NVS 存档,@PERSONA@ 处动态填 textarea。
-// 用 chunk 分段发,不把整页塞进 snprintf——页面里 style 带 '%',格式化会吃参数。
-static void send_sub(httpd_req_t *r, const char *tpl, const char *mark,
-                     const char *subst, size_t subst_len) {
-    const char *m = strstr(tpl, mark);
-    if (!m) { httpd_resp_send_chunk(r, tpl, HTTPD_RESP_USE_STRLEN); return; }
-    httpd_resp_send_chunk(r, tpl, (size_t)(m - tpl));
-    httpd_resp_send_chunk(r, subst, subst_len);
-    httpd_resp_send_chunk(r, m + strlen(mark), HTTPD_RESP_USE_STRLEN);
-}
+// 页面里 @X@ 占位符处回填 NVS 存档。用 chunk 分段发,不把整页塞进 snprintf——
+// 页面里 style 带 '%',格式化会吃参数。v1.4.1:send_sub 已并入 h_root 的「最早 mark」循环,删除。
 
 static esp_err_t h_root(httpd_req_t *r) {
     extern const char *ds_default_persona(void);
-    static const char MARK[] = "@PERSONA@";
     httpd_resp_set_type(r, "text/html; charset=utf-8");
-    if (!s_body) return httpd_resp_send(r, PAGE, HTTPD_RESP_USE_STRLEN);
-    // ① NVS 存档回填:linkmode/news/strm;键缺按默认(ds/关/关)
-    char lm[8] = "ds", nw[16] = "", sm[4] = "0";
-    if (prov_get("linkmode", lm, sizeof(lm)) <= 0) memcpy(lm, "ds", 3);
-    if (strcmp(lm, "qwen") && strcmp(lm, "auto")) memcpy(lm, "ds", 3);
-    if (prov_news_on()) memcpy(nw, " checked", 8);
-    { char v[8]; if (prov_get("strm", v, sizeof(v)) > 0 && v[0] == '1') sm[0] = '1'; }
-    // ② persona 转义填 textarea
+    if (!s_body) {
+        // v1.4.1:池分配失败不再发裸模板(@占位符字面量会暴露,爵爷踩坑),改独立低内存页;
+        // 裸模板路径就此彻底删除——任何情况下未替换的 PAGE 都不发给用户。
+        static const char LOWMEM[] =
+            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+            "<body style='font-family:sans-serif;background:#111;color:#eee;padding:18px;text-align:center'>"
+            "<h2 style='color:#FACC15;margin-top:60px'>内存紧张，请刷新重试</h2>"
+            "<p style='color:#c9c9d4'>若反复出现，请断开多余的设备连接后重新打开本页</p></body>";
+        return httpd_resp_send(r, LOWMEM, HTTPD_RESP_USE_STRLEN);
+    }
+    // ① NVS 存档回填:linkmode/news/strm/tts/persona_on;键缺按默认(ds/关/开/开)
+    // v1.4.2 修 checked checked:ts/po 原 [8] 装 " checked"(8 字符)无 NUL 终止,
+    // strlen 读穿到相邻数组再拼出第二个 checked;nw memcpy 8B 也不带 NUL。统一 [16]+显式 NUL。
+    char lm[8] = "split", ap[8] = "sf", lp[8] = "sf", tv[8] = "1";
+    char mv[24] = "", nw[16] = "", po[16] = " checked";
+    char ni[16] = "120";
+    // 爵爷令 2026-12-03:千问全链暂停——下拉无 qwen 项,回填恒 split(旧 NVS 值不读)
+    // { char v[16]; if (prov_get("linkmode", v, sizeof(v)) > 0 && !strcmp(v, "qwen")) memcpy(lm, "qwen", 5); }
+    { char v[16]; if (prov_get("aprov", v, sizeof(v)) > 0 && !strcmp(v, "ds")) memcpy(ap, "ds", 3); }
+    { char v[16];
+      if (prov_get("lprov", v, sizeof(v)) > 0) {
+          if (!strcmp(v, "mb")) memcpy(lp, "mb", 3);
+          else if (!strcmp(v, "sn")) memcpy(lp, "sn", 3);
+          else if (!strcmp(v, "ds")) memcpy(lp, "ds", 3);
+          else if (!strcmp(v, "lan")) memcpy(lp, "lan", 4);
+      } }
+    if (prov_news_on()) { memcpy(nw, " checked", 9); nw[8] = 0; }
+    if (!prov_tts_on()) memcpy(tv, "0", 2);
+    if (!prov_persona_on()) po[0] = 0;
+    { char v[16]; int n = prov_get("news_int", v, sizeof(v));
+      if (n > 0 && v[0]) snprintf(ni, sizeof(ni), "%d", prov_news_int_min()); }
+    // ② persona 转义填 textarea(persona_on=0 时也回填当前 NVS 值,重开即恢复)
     char per[1100];
     int n = prov_get("persona", per, sizeof(per));
     const char *src = (n > 0 && per[0]) ? per : ds_default_persona();
-    int o = snprintf(s_body, P_BODY, "<textarea name=persona rows=10 spellcheck=false>");
-    for (const char *p = src; *p && o < P_BODY - 16; p++) {          // HTML 转义,免人设里的尖括号坏页
+    // item92:id+oninput 供提交时判「人设未改」:没动过则禁用该字段,服务端按无字段处理不落 NVS
+    int o = snprintf(s_body, P_BODY, "<textarea name=persona rows=10 spellcheck=false id=persona oninput='PD=1'>");
+    // v1.4.1:护栏从 P_BODY-16 放宽到 P_BODY-8——&amp; 实占 5B+NUL=6B,旧护栏在剩 6-15B 时
+    // 白白截断(浪费尾部空间);新护栏保证任何转义写入后仍有 NUL 位。最坏仍截断但不越界。
+    for (const char *p = src; *p && o < P_BODY - 8; p++) {          // HTML 转义,免人设里的尖括号坏页
         switch (*p) {
         case '&': o += snprintf(s_body + o, P_BODY - o, "&amp;"); break;
         case '<': o += snprintf(s_body + o, P_BODY - o, "&lt;"); break;
@@ -354,31 +457,112 @@ static esp_err_t h_root(httpd_req_t *r) {
         }
     }
     o += snprintf(s_body + o, P_BODY - o, "</textarea>");
-    // ②b 音色下拉回填:NVS 值选中,空=默认项
-    { char dv[48] = "", qv[48] = "";
-      prov_get("dvoice", dv, sizeof(dv)); prov_get("qvoice", qv, sizeof(qv));
-      voice_opts(s_dopt, sizeof(s_dopt), DS_VOICE_SPEC, dv, 0);
-      voice_opts(s_qopt, sizeof(s_qopt), QW_VOICE_SPEC, qv, 10); }
-    // ③ 分段发送:@LINKMODE@→@NEWS@→@STRM@→@DVOICEOPTS@→@QVOICEOPTS@→@PERSONA@ 依序替换(表驱动,免嵌套地狱)
-    struct { const char *mark; const char *val; } subs[] = {
-        { "@LINKMODE@", lm }, { "@NEWS@", nw }, { "@STRM@", sm },
-        { "@DVOICEOPTS@", s_dopt }, { "@QVOICEOPTS@", s_qopt },
-    };
-    const char *tpl = PAGE;
-    for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
-        const char *m = strstr(tpl, subs[i].mark);
-        if (!m) continue;
-        httpd_resp_send_chunk(r, tpl, (size_t)(m - tpl));
-        httpd_resp_send_chunk(r, subs[i].val, strlen(subs[i].val));
-        tpl = m + strlen(subs[i].mark);
+    if (o >= P_BODY) o = P_BODY - 1;   // snprintf 截断时返回值会虚高,钳回实际缓冲区
+    s_body[o] = 0;                     // 显式终止:任何按 C 串读的路径都安全
+    // ②b MiMo 音色回填:NVS 值选中,空=默认冰糖
+    { prov_get("mvoice", mv, sizeof(mv));
+      voice_opts(s_mopt, sizeof(s_mopt), MIMO_VOICE_SPEC, mv); }
+    // ②c news_prompt 回填+HTML 转义(写入独立缓冲,textarea 内 & < > 都须转义)
+    // v1.4.2:空=预填 ds_news_prompt 默认全文(爵爷令:不再 placeholder,直接在默认文案上改);
+    // h_save 侧有 same_as_def 判,未改动保存仍删键回落默认,不会把默认文案误存成 custom。
+    prov_news_prompt(s_nprompt, sizeof(s_nprompt));
+    if (!s_nprompt[0]) {
+        extern const char *ds_news_prompt(void);
+        const char *def = ds_news_prompt();
+        snprintf(s_nprompt, sizeof(s_nprompt), "%s", def ? def : "");
     }
-    send_sub(r, tpl, MARK, s_body, (size_t)o);
+    { char tmp[640]; int m = 0;
+      for (const char *p = s_nprompt; *p && m < (int)sizeof(tmp) - 8; p++) {
+          if (*p == '&') { memcpy(tmp + m, "&amp;", 5); m += 5; }
+          else if (*p == '<') { memcpy(tmp + m, "&lt;", 4); m += 4; }
+          else if (*p == '>') { memcpy(tmp + m, "&gt;", 4); m += 4; }
+          else tmp[m++] = *p;
+      }
+      tmp[m] = 0;
+      memcpy(s_nprompt, tmp, sizeof(s_nprompt));
+    }
+    // ②d key 已填标志(item88/92):只回 '1'/'' 占位,不回显 key 明文;JS upd() 按 SV 判绿/红。
+    // item92:改 prov_size 只查长度——prov_get+96B 缓冲对 >95B 长 key 返回 INVALID_LENGTH 误判未存。
+    char kf_q[2]="", kf_b[2]="", kf_n[2]="", kf_m[2]="", kf_s[2]="", kf_d[2]="";
+    char kf_gu[2]="", kf_gk[2]="", kf_gm[2]="";
+    { 
+      struct { const char *nk; char *fl; } kf[] = {
+          {"qkey",kf_q},{"mbkey",kf_b},{"snkey",kf_n},{"mkey",kf_m},{"skey",kf_s},{"dkey",kf_d},
+          {"mgw_url",kf_gu},{"mgw_key",kf_gk},{"mgw_model",kf_gm}};
+      for (size_t i = 0; i < sizeof(kf)/sizeof(kf[0]); i++)
+          if (prov_size(kf[i].nk) > 1) kf[i].fl[0] = '1';   // >1:滤掉空串(长度含 NUL 时空串=1)
+    }
+    // ③ 分段发送(v1.4.1 重写):subs 必须按 PAGE 模板中 mark 出现顺序处理——
+    // strstr 从 tpl 当前位置向后找,顺序错位会把指针跳过未处理 mark(v1.4.1 首版实测:
+    // @NEWS@ 排第二把 tpl 跳到尾部,@TTS@/@DVOICEOPTS@/@QVOICEOPTS@/@PERSONA_ON@/@PERSONA@ 全裸奔)。
+    // 现按「模板中最早的 mark」逐个替换,顺序天然正确;@PERSONA@ 值是转义后的 textarea(s_body/o)。
+    // (@STRM@ 已不在模板且 strm 不再由网页处理,不列入。)
+    struct { const char *mark; const char *val; size_t vlen; } subs[] = {
+        { "@LINKMODE@", lm, 0 }, { "@APROV@", ap, 0 }, { "@LPROV@", lp, 0 },
+        { "@TTSV@", tv, 0 }, { "@MVOICE@", mv, 0 }, { "@MVOICEOPTS@", s_mopt, 0 },
+        { "@PERSONA_ON@", po, 0 }, { "@PERSONA@", NULL, (size_t)o },
+        { "@NEWS@", nw, 0 }, { "@NEWS_INT@", ni, 0 },
+        { "@NEWSPROMPT@", s_nprompt, 0 },
+        { "@K_QKEY@", kf_q, 0 }, { "@K_MBKEY@", kf_b, 0 }, { "@K_SNKEY@", kf_n, 0 },
+        { "@K_MKEY@", kf_m, 0 },
+        { "@K_SKEY@", kf_s, 0 }, { "@K_DKEY@", kf_d, 0 },
+        { "@K_MGW_URL@", kf_gu, 0 }, { "@K_MGW_KEY@", kf_gk, 0 }, { "@K_MGW_MODEL@", kf_gm, 0 },
+    };
+    for (size_t k = 0; k < sizeof(subs) / sizeof(subs[0]); k++) {
+        if (!subs[k].val) subs[k].val = s_body;          // @PERSONA@ 的 val 在循环前补
+        if (!subs[k].vlen) subs[k].vlen = strlen(subs[k].val);
+    }
+    const char *tpl = PAGE;
+    for (;;) {
+        const char *best = NULL; size_t bi = 0;
+        for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++) {
+            const char *m = strstr(tpl, subs[i].mark);
+            if (m && (!best || m < best)) { best = m; bi = i; }
+        }
+        if (!best) break;
+        if (best > tpl) httpd_resp_send_chunk(r, tpl, (size_t)(best - tpl));   // 相邻 mark 间距为 0 时同样防 0 块
+        // v1.4.1 铁证:空值 mark(nw/ts/po/news_prompt 可空)发 vlen=0 的 chunk,
+        // httpd_resp_send_chunk 会写 "0\r\n"——chunked 编码的终止符!客户端在此截断,
+        // @NEWS@ 之后整页丢失(人设后全消失案根因,非栈溢出)。空值直接跳过不发块。
+        if (subs[bi].vlen) httpd_resp_send_chunk(r, subs[bi].val, subs[bi].vlen);
+        tpl = best + strlen(subs[bi].mark);
+    }
+    if (*tpl) httpd_resp_send_chunk(r, tpl, HTTPD_RESP_USE_STRLEN);   // 尾段非空才发,防同款 0 块
     httpd_resp_send_chunk(r, NULL, 0);
+    // v1.4.1 自检(首个 GET 一次):PAGE 里每个 @X@ 占位符必须在 subs 名单内——
+    // 漏登记=该 mark 原样发给用户(裸奔)。按「最早 mark」循环后顺序已天然正确,只需查登记。
+    static bool s_mark_audited;
+    if (!s_mark_audited) {
+        s_mark_audited = true;
+        for (const char *p = PAGE; (p = strchr(p, '@')); ) {
+            const char *e = strchr(p + 1, '@');
+            if (!e || e == p + 1 || e - p > 20) { if (!e) break; p++; continue; }
+            char mk[24]; size_t ml = (size_t)(e - p + 1);
+            if (ml < sizeof(mk)) {
+                memcpy(mk, p, ml); mk[ml] = 0;
+                bool known = false;
+                for (size_t i = 0; i < sizeof(subs) / sizeof(subs[0]); i++)
+                    if (!strcmp(mk, subs[i].mark)) { known = true; break; }
+                if (!known) ESP_LOGW(TAG, "mark %.20s not in subs list", mk);
+            }
+            p = e + 1;
+        }
+    }
     return ESP_OK;
 }
 
+// key 去空白 + 只收可打印 ASCII;不合格拒写(信任边界)
+static void save_key(const char *nvs, char *v) {
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
+    size_t l = strlen(v);
+    while (l && (v[l - 1] == ' ' || v[l - 1] == '\t' || v[l - 1] == '\r' || v[l - 1] == '\n')) v[--l] = 0;
+    if (api_key_safe(v)) { prov_put(nvs, v); ESP_LOGI(TAG, "%s saved %uB", nvs, (unsigned)l); }
+    else ESP_LOGW(TAG, "%s rejected non-printable/empty", nvs);
+}
+
 static esp_err_t h_save(httpd_req_t *r) {
-    // 人设 maxlength=300 字(汉字 UTF-8 3B、URL 编码 3 倍→约 2,700B),加其余字段 < 4,096,故 body 够用。
+    // v1.4.1:人设解码上限 511B(P_VAL 512),URL 编码最坏 3 倍 → 单字段 ~1,533B;body 2,047B 内截断,
+    // form_get 按字段边界解析,截掉的字段按「无该字段」处理(留空=保持原值/默认),不产生半残写入。
     // 池在 prov_start 分配,免压 httpd 4KB 栈;配网结束即还堆。
     if (!s_body) return httpd_resp_send_500(r);
     char *body = s_body, *v = s_v;
@@ -408,16 +592,29 @@ static esp_err_t h_save(httpd_req_t *r) {
         }   // else: 留空+有旧 ssid → 保持原值,继续存其余字段
     }
     if (form_get(body, "pass", v, P_VAL) > 0) prov_put("pass", v);
-    if (form_get(body, "key",  v, P_VAL) > 0) prov_put("dkey", v);
-    if (form_get(body, "qkey",  v, P_VAL) > 0) prov_put("qkey", v);    // 2026-11-25 qwen realtime
-    // 音色下拉(2026-12-01):空=删键回落编译默认;非空走白名单校验,下次会话生效
-    if (form_get(body, "dvoice", v, P_VAL) >= 0) {
-        if (!*v) { prov_del("dvoice"); ESP_LOGI(TAG, "dvoice -> compile default"); }
-        else if (voice_safe(v)) { prov_put("dvoice", v); ESP_LOGI(TAG, "dvoice=%s", v); }
+    if (form_get(body, "key",  v, P_VAL) > 0) save_key("dkey", v);
+    if (form_get(body, "qkey", v, P_VAL) > 0) save_key("qkey", v);    // 2026-11-25 qwen realtime
+    if (form_get(body, "mbkey", v, P_VAL) > 0) save_key("mbkey", v);  // item90 面壁
+    if (form_get(body, "snkey", v, P_VAL) > 0) save_key("snkey", v);  // item90 商汤
+    // MiMo TTS 测试版(item74):网页留空沿用「保持原值」惯例;重填即覆盖(item88 删 clear 勾选)。
+    if (form_get(body, "mkey", v, P_VAL) > 0) {
+        save_key("mkey", v);
     }
-    if (form_get(body, "qvoice", v, P_VAL) >= 0) {
-        if (!*v) { prov_del("qvoice"); ESP_LOGI(TAG, "qvoice -> compile default"); }
-        else if (voice_safe(v)) { prov_put("qvoice", v); ESP_LOGI(TAG, "qvoice=%s", v); }
+    // SiliconFlow(item75):同 mkey 语义,留空保持,重填覆盖。
+    if (form_get(body, "skey", v, P_VAL) > 0) {
+        save_key("skey", v);
+    }
+    // magpie 网关(item80):三键同语义,留空保持,重填覆盖。key/url/model 不要求 sk- 形状。
+    {
+        if (form_get(body, "mgw_url", v, P_VAL) > 0) prov_put("mgw_url", v);
+        if (form_get(body, "mgw_key", v, P_VAL) > 0) prov_put("mgw_key", v);
+        if (form_get(body, "mgw_model", v, P_VAL) > 0) prov_put("mgw_model", v);
+    }
+    // MiMo 音色(item84):空=删键回落冰糖;非空限 冰糖/茉莉 白名单
+    if (form_get(body, "mvoice", v, P_VAL) >= 0) {
+        if (!*v) { prov_del("mvoice"); ESP_LOGI(TAG, "mvoice -> default 冰糖"); }
+        else if (mimo_voice_valid(v)) { prov_put("mvoice", v); ESP_LOGI(TAG, "mvoice=%s", v); }
+        else ESP_LOGW(TAG, "mvoice rejected (not 冰糖/茉莉)");
     }
     // LAN 泵流暗桩(2026-11-26 吞吐案):pump=<IP> 注入则会话键改测局域网裸 TCP 吞吐;空值清桩
     if (strstr(body, "pump=")) {
@@ -426,12 +623,58 @@ static esp_err_t h_save(httpd_req_t *r) {
     }
     // strm 不再由网页处理:入口已隐藏(2026-11-30),保留 NVS 原值,仅首次无键默认关。
     { char sv[8]; if (prov_get("strm", sv, sizeof(sv)) <= 0) prov_put("strm", "0"); }
-    // news 勾选框(2026-12-02):勾选=1,未勾=0(checkbox 不勾不提交,form_get 按字段边界判)
+    // v1.4 勾选框组(checkbox 不勾不提交,form_get 按字段边界判):news/persona_on
     prov_put("news", form_get(body, "news", v, P_VAL) >= 0 ? "1" : "0");
-    if (form_get(body, "linkmode", v, P_VAL) > 0) {
-        if (!strcmp(v,"ds") || !strcmp(v,"qwen") || !strcmp(v,"auto")) prov_put("linkmode", v);
+    // TTS 下拉(item84):1=mimo 0=关;Qwen 全家桶强制开(用 Qwen 默认音色)
+    {
+        bool is_q = (form_get(body, "linkmode", v, P_VAL) > 0) ? !strcmp(v, "qwen")
+                                                              : prov_linkmode() == 2;
+        int t = form_get(body, "tts", v, P_VAL);
+        prov_put("tts", (is_q || (t >= 0 && v[0] == '1')) ? "1" : "0");
     }
-    if (form_get(body, "persona", v, P_VAL) >= 0) {      // 存在即处理:空=删键恢复默认
+    bool persona_on = form_get(body, "persona_on", v, P_VAL) >= 0;
+    prov_put("persona_on", persona_on ? "1" : "0");
+    if (!persona_on) prov_del("persona");   // 关=用内置默认,清掉自定义免下次打开误用
+    // news_int(分钟):数字输入,空=删键回落 120;范围钳制在读取侧(prov_news_int_min)
+    if (form_get(body, "news_int", v, P_VAL) >= 0) {
+        char *t = v;
+        while (*t == ' ' || *t == '\t') t++;
+        if (!*t) { prov_del("news_int"); ESP_LOGI(TAG, "news_int -> default 120"); }
+        else {
+            bool digits = true;
+            for (char *p = t; *p; p++) if (*p < '0' || *p > '9') { digits = false; break; }
+            if (digits) { prov_put("news_int", t); ESP_LOGI(TAG, "news_int=%s", t); }
+            else ESP_LOGW(TAG, "news_int rejected non-digit");
+        }
+    }
+    // news_prompt(自定义播报提示词):v1.4.2 起 textarea 预填默认全文,未改动保存=删键回落默认
+    // (同 persona same_as_def 判);用户改过才存 custom,走 v1.4 前缀+约束段拼接。
+    if (form_get(body, "news_prompt", v, P_VAL) >= 0) {
+        char *t = v;
+        while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
+        size_t len = strlen(t);
+        while (len > 0 && (t[len - 1] == ' ' || t[len - 1] == '\t' || t[len - 1] == '\r' || t[len - 1] == '\n')) t[--len] = 0;
+        extern const char *ds_news_prompt(void);
+        const char *def = ds_news_prompt();
+        bool same_as_def = t[0] && def && !strcmp(t, def);
+        if (!t[0] || same_as_def) { prov_del("news_prompt"); ESP_LOGI(TAG, "news_prompt %s(default)", t[0] ? "== default" : "cleared"); }
+        else if (len > 500) { t[500] = 0; prov_put("news_prompt", t); ESP_LOGI(TAG, "news_prompt saved 500B(trunc)"); }
+        else { prov_put("news_prompt", t); ESP_LOGI(TAG, "news_prompt saved %uB", (unsigned)len); }
+    }
+    // item84 顶层二选一 + ASR/LLM 分步选路
+    bool is_qwen = false;
+    if (form_get(body, "linkmode", v, P_VAL) > 0) {
+        if (!strcmp(v, "qwen")) { prov_put("linkmode", "qwen"); is_qwen = true; }
+        else if (!strcmp(v, "split") || !strcmp(v, "ds")) { prov_put("linkmode", "split"); }
+    } else is_qwen = prov_linkmode() == 2;
+    if (!is_qwen) {
+        if (form_get(body, "aprov", v, P_VAL) > 0 &&
+            (!strcmp(v, "sf") || !strcmp(v, "ds"))) prov_put("aprov", v);
+        if (form_get(body, "lprov", v, P_VAL) > 0 &&
+            (!strcmp(v, "sf") || !strcmp(v, "mb") || !strcmp(v, "sn") || !strcmp(v, "ds") || !strcmp(v, "lan")))
+            prov_put("lprov", v);
+    }
+    if (form_get(body, "persona", v, P_VAL) >= 0 && persona_on) {      // 存在即处理:空=删键恢复默认
         char *t = v;
         while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
         size_t len = strlen(t);
@@ -442,12 +685,17 @@ static esp_err_t h_save(httpd_req_t *r) {
         // 页面已把默认全文填进框:用户不改直接保存时,提交的是默认的前 1,023 字节(被截断),
         // 若照存会把人设砍短。故判为「未改」即删键,走内置默认。
         bool same_as_def = t[0] && strncmp(t, def, strlen(t)) == 0 && strlen(t) + 4 >= strlen(def);
+        // item92 加固:默认人设 871B 超 P_VAL,未改动的旧页面会把它截到 511B 提交,
+        // same_as_def 双向前缀判不过 → 每次保存都把默认人设截短存成 custom(人设静默变短案)。
+        // 提交值恰为 P_VAL 上限且是默认人设前缀 → 同判「未改」删键回落默认。
+        bool trunc_def = t[0] && len == P_VAL - 1 && !strncmp(t, def, len);
         if (!t[0]) { prov_del("persona"); ESP_LOGI(TAG, "persona cleared (default)"); }
-        else if (same_as_def) { prov_del("persona"); ESP_LOGI(TAG, "persona == default, keep built-in"); }
+        else if (same_as_def || trunc_def) { prov_del("persona"); ESP_LOGI(TAG, "persona == default, keep built-in"); }
         else { prov_put("persona", t); ESP_LOGI(TAG, "persona saved %uB", (unsigned)strlen(t)); }
     }
+    prov_put("prov_done", "1");   // item95:配网完成标记,配网页首次提示据此永不再显示
     ESP_LOGI(TAG, "saved, rebooting");
-    httpd_resp_send(r, "OK,重启中…", HTTPD_RESP_USE_STRLEN);
+    httpd_resp_send_chunk(r, "OK,重启中…", HTTPD_RESP_USE_STRLEN);
     httpd_resp_send_chunk(r, NULL, 0);   // chunked 终结符,flush 后再重启免截断
     vTaskDelay(pdMS_TO_TICKS(800));
     esp_restart();
@@ -465,7 +713,17 @@ static bool scan_fill(void) {
     c.scan_time.active.max = 120;
     c.home_chan_dwell_time = 30;
     esp_err_t e = esp_wifi_scan_start(&c, true);
-    if (e != ESP_OK) { ESP_LOGW(TAG, "scan start %s", esp_err_to_name(e)); return false; }
+    if (e == ESP_ERR_WIFI_STATE) {
+        // r40:STA 重连风暴(init↔auth)中 WiFi 状态机拒扫;仅未关联时断开重试一次(已连不动,保 LAN)
+        wifi_ap_record_t ai;
+        if (esp_wifi_sta_get_ap_info(&ai) != ESP_OK) {
+            ESP_LOGW(TAG, "scan state-busy, disconnect+retry");
+            esp_wifi_disconnect();
+            vTaskDelay(pdMS_TO_TICKS(200));
+            e = esp_wifi_scan_start(&c, true);
+        }
+    }
+    if (e != ESP_OK) { ESP_LOGW(TAG, "scan start %s(%d)", esp_err_to_name(e), e); return false; }
     uint16_t n = AP_CACHE_N;
     e = esp_wifi_scan_get_ap_records(&n, s_ap_rec);
     if (e != ESP_OK) { ESP_LOGW(TAG, "scan get %s", esp_err_to_name(e)); return false; }   // 必须取走,否则驱动那块钱不还
@@ -530,13 +788,27 @@ static lv_obj_t *mk_label(lv_obj_t *par, const char *t, int x, int y) {
 
 static int s_qr_sc = 2;   // QR 实际 scale:按内存 4→3→2 退让,配网结束随 s_px 一起释放
 
-static void prov_screen(void) {
+static void prov_screen(bool lan) {
     extern const lv_font_t yumenBold17;
     s_scr = lv_obj_create(NULL);
     lv_obj_remove_flag(s_scr, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(s_scr, lv_color_hex(0xFFFFFF), 0);
     lv_obj_set_style_pad_all(s_scr, 0, 0);
     lv_obj_set_style_border_width(s_scr, 0, 0);
+
+    if (lan) {
+        // item93 LAN 配网页(2026-12-03):STA 已有 IP,httpd 0.0.0.0:80 同页复用;
+        // 屏显一个动态二维码 http://<sta-ip>(80 端口免写)。item95:底部小字行删除——
+        // montserrat_14 无中文字形全变方框,爵爷定不显示 IP。
+        char url[32];
+        snprintf(url, sizeof(url), "http://%s", s_lan_ip);
+        s_qr = lv_qrcode_create(s_scr);
+        lv_qrcode_set_size(s_qr, 200);
+        lv_qrcode_set_quiet_zone(s_qr, true);
+        lv_qrcode_set_data(s_qr, url);
+        lv_obj_set_pos(s_qr, (240 - 200) / 2, 48);
+        return;
+    }
 
     static const struct { const uint8_t *m; int n; } qr[2] = {
         { QR_JOIN, QR_JOIN_N }, { QR_PAGE, QR_PAGE_N },
@@ -550,19 +822,21 @@ static void prov_screen(void) {
     for (int t = 0; t < 3 && !s_px[0]; t++) {
         int sc = SC_TRY[t];
         w[0] = qr[0].n * sc; w[1] = qr[1].n * sc;
-        size_t need = (size_t)w[0] * w[0] * 2 + (size_t)w[1] * w[1] * 2;
-        uint8_t *blk = malloc(need);
-        if (blk) {
-            s_px[0] = blk;
-            s_px[1] = blk + (size_t)w[0] * w[0] * 2;
+        // r40:两码分开 malloc——单块 15.4KB 在碎堆上难凑,拆成 ~8.7K+~6.7K 两块成功率高得多
+        size_t n0 = (size_t)w[0] * w[0] * 2, n1 = (size_t)w[1] * w[1] * 2;
+        uint8_t *b0 = malloc(n0), *b1 = b0 ? malloc(n1) : NULL;
+        if (b0 && b1) {
+            s_px[0] = b0;
+            s_px[1] = b1;
             s_qr_sc = sc;
-            ESP_LOGI(TAG, "qr sc=%d %dx%d+%dx%d need=%uB ok free=%u maxblk=%u",
-                     sc, w[0], w[0], w[1], w[1], (unsigned)need,
+            ESP_LOGI(TAG, "qr sc=%d %dx%d+%dx%d need=%u+%uB ok free=%u maxblk=%u",
+                     sc, w[0], w[0], w[1], w[1], (unsigned)n0, (unsigned)n1,
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         } else {
+            free(b0); free(b1);
             ESP_LOGW(TAG, "qr sc=%d need=%uB fail free=%u maxblk=%u",
-                     sc, (unsigned)need,
+                     sc, (unsigned)(n0 + n1),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         }
@@ -601,44 +875,112 @@ static void prov_screen(void) {
 
 void prov_start(void) {
     if (s_on) return;
-    s_on = true;
+    s_on = true;            // 先置位:stream_task 自检/新闻见 prov_active 即让路,堵住启动竞态
+    int waited = 0;
+    for (;;) {
+        unsigned free8 = (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT);
+        unsigned maxblk = (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+        bool cloud_busy = demo_stream_selftest_busy() || ds_state() != DS_IDLE || qw_busy();
+        bool heap_risk = free8 < PROV_START_MIN_FREE || maxblk < PROV_START_MIN_MAXBLK;
+        if (!cloud_busy && !heap_risk) break;
+        if (!waited)
+            ESP_LOGW(TAG, "prov start defer: cloud=%d(st=%d ds=%d qw=%d) free=%u maxblk=%u",
+                     (int)cloud_busy, (int)demo_stream_selftest_busy(), (int)ds_state(), (int)qw_busy(),
+                     free8, maxblk);
+        if (waited >= PROV_START_WAIT_MS) {
+            ESP_LOGE(TAG, "prov start abort: cloud/heap busy after %dms free=%u maxblk=%u(需>=%u/%u)",
+                     PROV_START_WAIT_MS, free8, maxblk, PROV_START_MIN_FREE, PROV_START_MIN_MAXBLK);
+            s_on = false;
+            return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+        waited += 100;
+    }
+    if (waited) ESP_LOGI(TAG, "prov start ready after %dms", waited);
     if (!s_pool) {          // 配网期一次性池,配网结束/重启即还堆(常态 0B .bss)
-        s_pool = malloc(P_BODY + P_VAL + P_JSON + AP_CACHE_N * sizeof(wifi_ap_record_t));
+        size_t need = P_BODY + P_VAL + P_JSON + AP_CACHE_N * sizeof(wifi_ap_record_t);
+        s_pool = malloc(need);
+        if (!s_pool) {      // v1.4.1 爵爷批:失败 500ms 后重试一次(碎片/瞬时占用常可恢复);仍败由 h_root 低内存页兜底
+            ESP_LOGW(TAG, "pool alloc fail need=%u free=%u, retry in 500ms",
+                     (unsigned)need, (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+            vTaskDelay(pdMS_TO_TICKS(500));
+            s_pool = malloc(need);
+            if (!s_pool) ESP_LOGW(TAG, "pool alloc retry fail free=%u maxblk=%u",
+                                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        }
         if (s_pool) {
             s_body = s_pool;
             s_v    = s_body + P_BODY;
             s_out  = s_v + P_VAL;
             s_ap_rec = (wifi_ap_record_t *)(s_out + P_JSON);
-        } else ESP_LOGW(TAG, "pool alloc fail");
+            ESP_LOGI(TAG, "pool ok %uB free=%u maxblk=%u", (unsigned)need,
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        }
     }
-    // 2026-11-23 铁证:此前从未建 AP 的 netif,故 AP 起不来、无 DHCP、192.168.4.1 不存在,
-    // 手机连上拿不到地址,②码自然打不开页。APSTA 模式下 STA netif 由 wifi_start 建,AP 须在这里另建。
-    demo_radio_network_prepare();          // netif 栈先就绪,建 AP netif 才有依赖
-    if (!esp_netif_get_handle_from_ifkey("WIFI_AP_DEF")) {
-        if (!esp_netif_create_default_wifi_ap()) { ESP_LOGW(TAG, "ap netif fail"); return; }
-    }
-    wifi_config_t ap = {0};
-    memcpy(ap.ap.ssid, PROV_SSID, strlen(PROV_SSID));
-    ap.ap.ssid_len = (uint8_t)strlen(PROV_SSID);
-    ap.ap.max_connection = 4;
-    ap.ap.authmode = WIFI_AUTH_OPEN;
-    if (ds_state() == DS_IDLE) scan_fill();                    // 预扫:此刻 AP 未起,断流不伤手机;对话中不扫
-    esp_err_t e = esp_wifi_set_mode(WIFI_MODE_APSTA);          // STA 不动,DS 照连
-    if (e != ESP_OK) ESP_LOGW(TAG, "mode %s", esp_err_to_name(e));
-    e = esp_wifi_set_config(WIFI_IF_AP, &ap);
-    if (e != ESP_OK) ESP_LOGW(TAG, "ap cfg %s", esp_err_to_name(e));
-    e = esp_wifi_start();                                      // 已起则幂等
-    if (e != ESP_OK && e != ESP_ERR_WIFI_CONN) ESP_LOGW(TAG, "wifi start %s", esp_err_to_name(e));
-    {   // 报出 AP 实况:没 IP 即证明手机连上也打不开页
-        esp_netif_t *apn = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    // item93(2026-12-03 爵士爷令):STA 已拿到 IP → LAN 配网页——不切 AP 热点、不停外网,
+    // httpd 本就绑 0.0.0.0:80,局域网手机直连;屏显 http://<sta-ip> 二维码。
+    // 未连 WiFi 维持原 AP 配网流程,页面/保存/NVS 全复用,此处只分流 WiFi 侧动作。
+    bool lan = false;
+    {
+        // r40 修:只看 IP 非零不够——断开后 netif 残留旧 DHCP IP,wifi=0 仍误判 lan
+        // → 跳过建 AP,「AI Passport」热点不广播(断网按齿轮进不去案)。必须 STA 真关联。
+        wifi_ap_record_t ap_info;
+        bool wifi_conn = esp_wifi_sta_get_ap_info(&ap_info) == ESP_OK;
+        esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
         esp_netif_ip_info_t ip = {0};
-        if (apn && esp_netif_get_ip_info(apn, &ip) == ESP_OK)
-            ESP_LOGI(TAG, "ap up ssid=%s ip=" IPSTR, PROV_SSID, IP2STR(&ip.ip));
+        bool ip_ok = sta && esp_netif_get_ip_info(sta, &ip) == ESP_OK && ip.ip.addr;
+        if (wifi_conn && ip_ok) {
+            char essid[33] = {0};
+            memcpy(essid, ap_info.ssid, 32);
+            snprintf(s_lan_ip, sizeof(s_lan_ip), IPSTR, IP2STR(&ip.ip));
+            lan = true;
+            ESP_LOGI(TAG, "lan sta ip=%s ssid=%s", s_lan_ip, essid);
+        } else {
+            ESP_LOGW(TAG, "lan check fail wifi_conn=%d sta=%s ip=" IPSTR,
+                     (int)wifi_conn, sta ? "ok" : "null", IP2STR(&ip.ip));
+        }
+    }
+    if (lan) {
+        ESP_LOGI(TAG, "lan mode sta ip=%s url=http://%s/", s_lan_ip, s_lan_ip);
+        if (ds_state() == DS_IDLE) scan_fill();      // 页面 SSID 下拉缓存,与 AP 路径同预扫
+    } else {
+        // 2026-11-23 铁证:此前从未建 AP 的 netif,故 AP 起不来、无 DHCP、192.168.4.1 不存在,
+        // 手机连上拿不到地址,②码自然打不开页。APSTA 模式下 STA netif 由 wifi_start 建,AP 须在这里另建。
+        esp_wifi_disconnect();   // r40:断 STA 重连风暴(密码错 init↔auth 循环),否则 scan_fill 全 ESP_ERR_WIFI_STATE
+        demo_radio_network_prepare();          // netif 栈先就绪,建 AP netif 才有依赖
+        if (!esp_netif_get_handle_from_ifkey("WIFI_AP_DEF")) {
+            if (!esp_netif_create_default_wifi_ap()) { ESP_LOGW(TAG, "ap netif fail"); s_on = false; return; }
+        }
+        wifi_config_t ap = {0};
+        memcpy(ap.ap.ssid, PROV_SSID, strlen(PROV_SSID));
+        ap.ap.ssid_len = (uint8_t)strlen(PROV_SSID);
+        ap.ap.max_connection = 4;
+        ap.ap.authmode = WIFI_AUTH_OPEN;
+        if (ds_state() == DS_IDLE) scan_fill();                // 预扫:此刻 AP 未起,断流不伤手机;对话中不扫
+        esp_err_t e = esp_wifi_set_mode(WIFI_MODE_APSTA);      // STA 不动,DS 照连
+        if (e != ESP_OK) ESP_LOGW(TAG, "mode %s(%d)", esp_err_to_name(e), e);
+        e = esp_wifi_set_config(WIFI_IF_AP, &ap);
+        if (e != ESP_OK) ESP_LOGW(TAG, "ap cfg %s(%d)", esp_err_to_name(e), e);
+        e = esp_wifi_start();                                  // 已起则幂等
+        if (e != ESP_OK && e != ESP_ERR_WIFI_CONN) ESP_LOGW(TAG, "wifi start %s(%d)", esp_err_to_name(e), e);
+        {   // 报出 AP 实况:没 IP 即证明手机连上也打不开页
+            wifi_config_t rc = {0};
+            if (esp_wifi_get_config(WIFI_IF_AP, &rc) == ESP_OK)
+                ESP_LOGI(TAG, "ap cfg readback ssid=%.32s auth=%d", rc.ap.ssid, rc.ap.authmode);
+            esp_netif_t *apn = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+            esp_netif_ip_info_t ip = {0};
+            if (apn && esp_netif_get_ip_info(apn, &ip) == ESP_OK)
+                ESP_LOGI(TAG, "ap up ssid=%s ip=" IPSTR, PROV_SSID, IP2STR(&ip.ip));
+            else ESP_LOGW(TAG, "ap up fail: no ap netif/ip");
+        }
     }
 
     if (!s_srv) {
         httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-        cfg.stack_size = 4096;
+        cfg.stack_size = 8192;   // v1.4.1:4096 实测溢出(串口 stack overflow in task httpd),h_root 分段
+                                // 发送+转义循环+httpd 内部缓冲超 4KB;取 8192 留一倍余量,DRAM 代价 4KB
         cfg.max_uri_handlers = 4;
         cfg.lru_purge_enable = true;
         if (httpd_start(&s_srv, &cfg) == ESP_OK) {
@@ -651,11 +993,14 @@ void prov_start(void) {
     if (bsp_lvgl_lock(500)) {
         s_prev_scr = lv_screen_active();
         demo_playback_page(true);          // 停立绘,同锁放行 LVGL 刷屏
-        prov_screen();
+        prov_screen(lan);
         lv_screen_load(s_scr);
         lv_obj_invalidate(s_scr);          // 强制全屏重画
         bsp_lvgl_unlock();
     }
+    ESP_LOGI(TAG, "prov screen up lan=%d free=%u maxblk=%u", (int)lan,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 }
 
 void prov_exit(void) {
@@ -665,14 +1010,18 @@ void prov_exit(void) {
     s_pool = s_body = s_v = s_out = NULL;
     s_ap_rec = NULL; s_ap_n = 0;
     if (s_srv) { httpd_stop(s_srv); s_srv = NULL; }
+    {   // r40:AP 兜底路径断过 STA,退出配网页恢复重连(已连则幂等跳过)
+        extern bool demo_stream_wifi_ok(void);
+        if (!demo_stream_wifi_ok()) esp_wifi_connect();
+    }
     if (bsp_lvgl_lock(500)) {
         if (s_prev_scr) lv_screen_load(s_prev_scr);
         s_prev_scr = NULL;
-        if (s_scr) { lv_obj_delete(s_scr); s_scr = NULL; s_img[0] = s_img[1] = NULL; }
+        if (s_scr) { lv_obj_delete(s_scr); s_scr = NULL; s_img[0] = s_img[1] = NULL; s_qr = NULL; }
         demo_playback_page(false);
         bsp_lvgl_unlock();
     }
-    free(s_px[0]); s_px[0] = NULL;
-    s_px[1] = NULL;
+    free(s_px[0]); s_px[0] = NULL;   // r40:两码已分块 malloc,各自释放
+    free(s_px[1]); s_px[1] = NULL;
     demo_playback_restore();
 }

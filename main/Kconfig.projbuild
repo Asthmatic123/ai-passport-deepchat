@@ -22,6 +22,27 @@ menu "DeepSeek direct voice"
         default 30
 endmenu
 
+menu "MiMo TTS test"
+    config MIMO_API_KEY
+        string "MiMo API key (test only; empty = NVS mkey/DS fallback)"
+        default ""
+endmenu
+
+menu "SiliconFlow free chain"
+    config SF_API_KEY
+        string "SiliconFlow API key (test only; empty = NVS skey/DS fallback)"
+        default ""
+    config SF_ASR_MODEL
+        string "SiliconFlow ASR model"
+        default "XingChenAGI/XingChenASR-V3.2"
+    config SF_CHAT_MODEL
+        string "SiliconFlow chat model"
+        default "XingChenAGI/Xing4.1-Preview"
+    config SF_FALLBACK_MODEL
+        string "SiliconFlow fallback chat model"
+        default "Qwen/Qwen2.5-7B-Instruct"
+endmenu
+
 menu "DeepSeek web tools"
     config DEEPSEEK_WEB_SEARCH
         bool "enable server-side web search (deepseek_web_search)"

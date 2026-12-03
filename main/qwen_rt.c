@@ -1,5 +1,8 @@
 // main/qwen_rt.c —— Qwen realtime 实时语音通路(爵爷 2026-11-25 批,大肥鱼-掌门终案)。
 //
+// 爵爷令 2026-12-03:千问全链暂停——prov_linkmode() 恒 1(仅 DS/分步),qw_ready() 恒 false,
+// 主路径不会进入;本文件代码原样保留,恢复时改回 provision.c 的 prov_linkmode() 即可。
+//
 // 交互终案(2026-11-27 PTT/press-to-connect):turn_detection=null,轮次边界全由按键定。
 // 未开时按下即连;连接期可继续按住,ACTIVE 后首个有效 mic 节拍才开始供音。
 // 松开给 250ms 容迟吞抖动/短促重按;满 300ms=commit+response.create,不足=input_audio_buffer.clear。
@@ -48,7 +51,7 @@ static const char *TAG = "qwen";
 static volatile qw_state_t s_state = QW_IDLE;
 static volatile bool s_stop;
 static char s_host[96];
-static char s_auth[160];
+static char s_auth[320];   // item89:"Bearer "+256B key 余量(原160会截断长key)
 static volatile bool s_responding;
 static qw_ptt_t s_ptt;                    // PTT 状态:仅 s_ptt_mux 内整块读写
 static qw_ptt_end_t s_ptt_end;             // Published to TX by the sole PCM producer.
@@ -105,7 +108,7 @@ extern void ds_hist_append(uint8_t role, const char *txt);
 bool qw_ready(void) {
     extern int prov_linkmode(void);        // 2026-11-26 隔离:1=仅 ds,qwen 全链不起
     if (prov_linkmode() == 1) return false;
-    char k[128] = "";
+    char k[256] = "";
     if (prov_get("qkey", k, sizeof(k)) <= 0 || !k[0]) return false;
     return true;
 }
@@ -179,7 +182,17 @@ bool qw_play_muted(void) {
     portENTER_CRITICAL(&s_ptt_mux);
     const bool key_active = s_ptt.recording || s_ptt.down;
     portEXIT_CRITICAL(&s_ptt_mux);
-    return key_active || s_suppress;
+    // v1.4:tts=0 时静音全部下行(配合 modalities=["text"] 双保险;服务端若仍发 audio.delta 也丢弃)
+    // NVS 读仅在会话建立/收键沿刷新,不每帧读
+    static bool s_tts_cached = true;
+    static int64_t s_tts_next_us;
+    int64_t now = esp_timer_get_time();
+    if (now >= s_tts_next_us) {
+        extern bool prov_tts_on(void);
+        s_tts_cached = prov_tts_on();
+        s_tts_next_us = now + 2000000;   // 2s 缓存窗,配网页改动重启后才生效(会话期本就不热更)
+    }
+    return key_active || s_suppress || !s_tts_cached;
 }
 bool qw_waiting_for_mic(void) {
     portENTER_CRITICAL(&s_ptt_mux);
@@ -817,7 +830,10 @@ static void qw_task(void *arg) {
         }
 #endif
         // session.update(人设 JSON 转义:只转 " 与 \,控制字符丢)
-        const char *persona = ds_persona_text();
+        // v1.4:persona_on=0 时 instructions 用内置默认,忽略 NVS persona
+        extern bool prov_persona_on(void);
+        const char *persona = prov_persona_on() ? ds_persona_text() : NULL;
+        if (!persona) { extern const char *ds_default_persona(void); persona = ds_default_persona(); }
         char esc[1100];
         size_t eo = 0;
         for (const char *p = persona; *p && eo + 3 < sizeof(esc); p++) {
@@ -825,15 +841,18 @@ static void qw_task(void *arg) {
             if ((unsigned char)*p >= 0x20) esc[eo++] = *p;
         }
         esc[eo] = 0;
-        char qvb[48];
-        const char *qv = (prov_get("qvoice", qvb, sizeof(qvb)) > 0 && qvb[0]) ? qvb : QW_VOICE;
+        const char *qv = QW_VOICE;   // item84:配网页取消音色选择,Qwen 用默认音色
+        // v1.4:tts=0 时 modalities 只发 text(若服务端不认,收到 audio.delta 由 qw_play_muted 丢弃)
+        extern bool prov_tts_on(void);
+        const bool tts_on_now = prov_tts_on();
+        const char *modalities = tts_on_now ? "\"modalities\":[\"text\",\"audio\"]" : "\"modalities\":[\"text\"]";
         int sl = snprintf(txbuf, QW_TXBUF_CAP, "{\"type\":\"session.update\",\"session\":{"
-            "\"modalities\":[\"text\",\"audio\"],\"voice\":\"%s\","
+            "%s,\"voice\":\"%s\","
             "\"input_audio_format\":\"pcm\",\"output_audio_format\":\"pcm\","
             "\"instructions\":\"%s\","
             "\"turn_detection\":null}}",   // PTT:null=手动 commit 模式(百晓道人调研 2026-11-26:官方原生 push-to-talk,仅首发音频前可设)
-            qv, esc);
-        ESP_LOGI(TAG, "session.update voice=%s", qv);
+            modalities, qv, esc);
+        ESP_LOGI(TAG, "session.update voice=%s modalities=%s", qv, tts_on_now ? "text+audio" : "text");
         if (sl >= QW_TXBUF_CAP) { failmsg = "配置帧溢出"; goto out; }
         if (ws_send_text(tls, txbuf) != 0) { failmsg = "配置发送失败"; goto out; }
         memset(&s_rs, 0, sizeof(s_rs));
@@ -980,7 +999,7 @@ void qw_open(void) {
     }
     if (s_state != QW_IDLE) return;
     // 建任务前一次性组串:会话期 qw_ready 纯读,此串无人再写,无竞态
-    char k[128] = "";
+    char k[256] = "";
     prov_get("qkey", k, sizeof(k));
     snprintf(s_auth, sizeof(s_auth), "Bearer %s", k);
     snprintf(s_host, sizeof(s_host), "cn-beijing.maas.qianwenaiapi.com");   // 千问云无空间ID,域名固定

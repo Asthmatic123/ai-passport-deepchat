@@ -15,7 +15,21 @@ struct button_driver_t {
 enum { BUTTON_INACTIVE, BUTTON_ACTIVE };
 typedef struct button_dev_t *button_handle_t;
 typedef struct { uint16_t long_press_time, short_press_time; } button_config_t;
-typedef enum { BUTTON_PRESS_DOWN, BUTTON_PRESS_UP, BUTTON_SINGLE_CLICK, BUTTON_DOUBLE_CLICK, BUTTON_LONG_PRESS_START } button_event_t;
+typedef enum {
+    BUTTON_PRESS_DOWN = 0,
+    BUTTON_PRESS_UP,
+    BUTTON_PRESS_REPEAT,
+    BUTTON_PRESS_REPEAT_DONE,
+    BUTTON_SINGLE_CLICK,
+    BUTTON_DOUBLE_CLICK,
+    BUTTON_MULTIPLE_CLICK,
+    BUTTON_LONG_PRESS_START,
+    BUTTON_LONG_PRESS_HOLD,
+    BUTTON_LONG_PRESS_UP,
+    BUTTON_PRESS_END,
+    BUTTON_EVENT_MAX,
+    BUTTON_NONE_PRESS,
+} button_event_t;
 typedef struct { int unused; } button_event_args_t;
 typedef void (*button_cb_t)(void *, void *);
 esp_err_t iot_button_create(const button_config_t *, const button_driver_t *, button_handle_t *);

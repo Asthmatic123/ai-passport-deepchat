@@ -43,8 +43,33 @@ run_static_checks() {
         tests/test_key_guard.c -o "${test_dir}/test_key_guard"
     "${test_dir}/test_key_guard"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
-        tests/test_qwen_rt_core.c -o "${test_dir}/test_qwen_rt_core"
+        tests/test_qwen_rt_core.c -o "${test_dir}/test_qwen_rt_core" -lm
     "${test_dir}/test_qwen_rt_core"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_chat_meta_scan.c -o "${test_dir}/test_chat_meta_scan"
+    "${test_dir}/test_chat_meta_scan"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_mimo_stream_parse.c -o "${test_dir}/test_mimo_stream_parse"
+    "${test_dir}/test_mimo_stream_parse"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_sf_chain.c -o "${test_dir}/test_sf_chain"
+    "${test_dir}/test_sf_chain"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_mimo_play_gate.c -o "${test_dir}/test_mimo_play_gate"
+    "${test_dir}/test_mimo_play_gate"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_mimo_playback_sim.c -o "${test_dir}/test_mimo_playback_sim"
+    "${test_dir}/test_mimo_playback_sim"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_mimo_flash_ring.c -o "${test_dir}/test_mimo_flash_ring"
+    "${test_dir}/test_mimo_flash_ring"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_mimo_rate_stretch.c -o "${test_dir}/test_mimo_rate_stretch"
+    "${test_dir}/test_mimo_rate_stretch"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+        tests/test_magpie_chain.c -o "${test_dir}/test_magpie_chain"
+    "${test_dir}/test_magpie_chain"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Icomponents/bsp/src \
         tests/test_bsp_display_rounding.c components/bsp/src/bsp_display_rounding.c \
         -o "${test_dir}/test_bsp_display_rounding"
@@ -72,9 +97,13 @@ run_static_checks() {
         -o "${test_dir}/test_bsp_audio_recovery"
     "${test_dir}/test_bsp_audio_recovery"
     for demo in audio low_power ble wifi; do
+        local demo_defs=()
+        if [[ "${demo}" == ble ]]; then
+            demo_defs=(-DCONFIG_BT_ENABLED=1)
+        fi
         "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
             -ffunction-sections -fdata-sections -Itests/demo_stubs -Imain \
-            "tests/test_demo_${demo}_runtime.c" "${dead_strip_flag}" \
+            "tests/test_demo_${demo}_runtime.c" "${demo_defs[@]}" "${dead_strip_flag}" \
             -o "${test_dir}/test_demo_${demo}_runtime"
         "${test_dir}/test_demo_${demo}_runtime"
     done

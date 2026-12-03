@@ -17,3 +17,7 @@ managed_components/
 build-prod/
 build-test/
 tools/__pycache__/
+
+# v1.5 构建产物与本地组件链接(2026-12-03 发版)
+build-v111/
+managed_components

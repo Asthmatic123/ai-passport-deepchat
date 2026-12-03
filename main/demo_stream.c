@@ -41,6 +41,7 @@ static TaskHandle_t s_task;
 static volatile bool s_run;
 static volatile bool s_wifi_ok;
 static volatile bool s_wifi_ever;              // 曾连上过:开机联网宽限只给「从未连上」的前 30s(v1.1.4)
+static int  s_provisioned = -1;                // item95:-1未判 0未配网 1已配网(懒判,重启前 NVS 不变)
 static esp_netif_t *s_netif;
 static esp_event_handler_instance_t s_ev_wifi, s_ev_ip;
 // 底部 UI 控件
@@ -51,21 +52,25 @@ static bool s_page_on;                    // 全页浏览在身(定义在后,先
 static void ds_page_exit(void);           // 前向:退页/换焦点时收浏览态
 static int s_volume = 60;                 // 音量百分比
 // 2026-11-24 新版 5 焦点一阶循环:①音量− ②音量+ ③台词卡/Mic ④展开 ⑤齿轮;默认 ③
-// 2026-12-02 爵爷终定轮转序:VOLM(0)→VOLP(1)→NEWS(2)→CARD(3)→CHEV(4)→GEAR(5)
-// 音量+ 按 DOWN 一步即到报纸;开机默认 CARD=3。case 全用常量,勿用裸数字。
-#define UI_FOC_VOLM 0
-#define UI_FOC_VOLP 1
-#define UI_FOC_NEWS 2
-#define UI_FOC_CARD 3
-#define UI_FOC_CHEV 4
-#define UI_FOC_GEAR 5
+// UI_FOC_* 定义已移 demo.h(r31:demo_playback.c 画焦点框也用,两处共用防裸数字漂移)
 static int  s_icon_sel = UI_FOC_CARD;
 static volatile bool s_icon_pressed;      // OK 按下态(仅绘制用)
 static volatile bool s_mic_held;          // mic 物理按住期(2026-11-23 爵爷令:仅此段锁键)
 static volatile bool s_news_on;           // 新闻播报态缓存:stream_task 每拍刷新,NVS 不直读绘制路径
+static volatile bool s_selftest_busy;       // 开机 ds_selftest 同步 TLS 窗口:配网页据此避让堆峰
+bool demo_stream_selftest_busy(void) { return s_selftest_busy; }
+// v1.4 长按 UP/DOWN 连翻:0=无 1=UP(上一页) 2=DOWN(下一页);stream_task 每 20ms 拍检查,
+// LONG 认定后约 800ms 首翻,之后 1.5s/页,松手(RELEASE)即停。短按 CLICK 仍走 icon_rot 轮转不变。
+static volatile int  s_page_hold;         // 0/1/2
+static volatile int64_t s_page_next_us;   // 下一次手动翻页时刻(us),0=未排程
+static volatile bool s_page_manual;       // 本条消息已被长按手动接管,松手后不再自动翻
+#define PAGE_HOLD_FIRST_US    800000LL     // LONG 认定后首翻延迟
+#define PAGE_HOLD_INTERVAL_US 1500000LL    // 首翻之后连翻间隔
 
 int  demo_stream_icon_sel(void) { return s_icon_sel; }
 bool demo_stream_news_on(void) { return s_news_on; }
+// item85:报纸入口隐藏后为固定 5 项轮转 VOLM→VOLP→CARD→CHEV→GEAR(恢复见 UI_FOC_* 注释)。
+static int icon_rot(int cur, int dir) { return (cur + dir + 5) % 5; }
 bool demo_stream_wifi_ok(void) { return s_wifi_ok; }
 int  demo_stream_volume(void) { return s_volume; }        // 音量百分比
 bool demo_stream_icon_pressed(void) { return s_icon_pressed; }
@@ -133,10 +138,22 @@ int demo_stream_ui_tone(void) {
 static char s_ui_scratch[128];              // 状态文案暂存;正文态不走它,直取 s_msg 指针(静态 1024)
 // 只读指针版:正文态返回 s_msg 本体(会话期堆块/静态兜底皆可),状态文案落 s_ui_scratch。
 // 调用方不得改写返回值;指针在下次 msg_store/clear 前有效。
+// item95:配网页首次提示条件(卡内第三行用);stream_task 沿触发重贴,ui_text_ref 取文案
+static bool prov_hint_now(void) {
+    if (s_provisioned < 0) {
+        char dv[8], sv[64];
+        s_provisioned = (prov_get("prov_done", dv, sizeof(dv)) > 0 && dv[0] == '1') ||
+                        (prov_get("ssid", sv, sizeof(sv)) > 0 && sv[0]) ? 1 : 0;
+    }
+    return s_provisioned == 0 && !s_wifi_ever && esp_timer_get_time() > 10000000LL;
+}
+
 const char *demo_stream_ui_text_ref(void) {
     int qs = qw_ui_state();
     switch (demo_stream_ui_state()) {
-    case 0: snprintf(s_ui_scratch, sizeof(s_ui_scratch), "按住确定键说话"); break;
+    case 0: snprintf(s_ui_scratch, sizeof(s_ui_scratch),
+                     prov_hint_now() ? "按住确定键说话\n长按上/下键翻页\n按齿轮扫码配网"
+                                     : "按住确定键说话\n长按上/下键翻页"); break;
     // PTT:qwen 会话非播报非按住时卡示「按住说话」;DS 录音仍走原秒数文案
     case 1: snprintf(s_ui_scratch, sizeof(s_ui_scratch), qs ? (qw_holding() ? "录音中 %02d s" : "按住说话") : "正在录音 %02d s", demo_stream_rec_secs()); break;
     case 2:
@@ -172,8 +189,9 @@ bool demo_stream_ui_text(char *buf, size_t cap) {
 int demo_stream_ui_sig(void) {
     int st = demo_stream_ui_state();
     int sec = st == 1 ? demo_stream_rec_secs() : (st == 2 || st == 4 ? demo_stream_ui_secs() : 0);
-    return ((demo_stream_icon_sel() * 2 + (s_icon_pressed ? 1 : 0)) * 7 + st) * 64 + (sec & 63)
-           + (s_news_on ? 65536 : 0);   // 高位:新闻态变→整图重贴(图标在顶栏,非卡区)
+    int sig = ((demo_stream_icon_sel() * 2 + (s_icon_pressed ? 1 : 0)) * 7 + st) * 64 + (sec & 63)
+              + (s_news_on ? 65536 : 0);   // 高位:新闻态变→整图重贴(图标在顶栏,非卡区)
+    return sig;
 }
 static volatile bool s_paused;            // 对话激活→停推流收/刷
 static inline bool stream_paused(void);   // 前向声明(stream_task 在用)
@@ -192,8 +210,8 @@ static void audio_stop(void);
 
 // 焦点高亮:旧 LVGL 控件(已藏);待机选项由 s_icon_sel 记,icon 绘制后按它出选中色
 // ── DS 对话记录(气泡用):只留最新一句,不分用户/agent(爵爷 2026-11-23) ──
-// 假流式(bug&spec 第1条):每页停留 = 本页字数 × 0.175 s(实测 31 字 5.44 s 的 PCM 时长)
-#define CARD_SEC_PER_HANZI 175000ULL
+// 假流式(bug&spec 第1条):答话每页固定停留 4s,翻到末页停住
+#define CARD_PAGE_MS 4000
 static volatile uint32_t s_play_bytes;            // 本轮 TTS 已播 PCM 字节
 static int64_t s_card_due_us;                     // 本页翻页时刻
 static volatile bool s_msg_dirty;
@@ -270,6 +288,7 @@ static void msg_store_ex(char *dst, size_t cap, const char *txt, bool preserve_g
     msg_copy_trunc(dst, cap, clean);
     s_msg_dirty = true;
     if (!grow) {
+        s_page_manual = false;
         s_card_due_us = 0;
         demo_playback_card_reset();          // 新一句:台词卡回到第一页
     } else {
@@ -306,6 +325,8 @@ bool demo_stream_msg_dirty(void) { bool d = s_msg_dirty; s_msg_dirty = false; re
 void demo_stream_msg_clear(void) {
     s_agent_waiting = false;
     s_asr_show_us = 0;
+    s_page_manual = false;
+    s_card_due_us = 0;
     if (!s_msg[0]) return;
     s_msg[0] = 0;
     s_msg_from = 0;
@@ -480,6 +501,7 @@ static void on_got_ip(void *a, esp_event_base_t b, int32_t id, void *d) {
       } else ESP_LOGI("stream", "PC推流未开(设定页勾选后重启生效)"); }
 }
 static void on_wifi_disc(void *a, esp_event_base_t b, int32_t id, void *d) {
+    if (prov_active()) return;   // r40:配网页 AP 兜底期间不自动重连 STA,否则 init↔auth 风暴堵死 scan
     s_wifi_ok = false;
     stream_video_wifi_up(false);
     esp_wifi_connect();
@@ -548,12 +570,14 @@ static void stream_task(void *arg) {
     int64_t st_since = esp_timer_get_time();
     int64_t last_ui = 0;
     while (s_run) {
-        if (!st_done && s_wifi_ok) {
+        if (!st_done && s_wifi_ok && !prov_active()) {   // 配网页优先:勿在 AP 启动窗口并起 TLS 自检
             if (qw_busy()) st_done = true;    // qwen 会话期勿并起自检(堆峰无兜底,判官审查 2026-11-25)
             else {
                 st_done = true;
                 esp_task_wdt_delete(NULL);    // 自检同步走网络可数十秒,超 5s 狗限:摘狗跑,毕即复挂
+                s_selftest_busy = true;
                 ds_selftest();
+                s_selftest_busy = false;
                 esp_task_wdt_add(NULL);
             }   // 等 IP 后静音走一遍 ASR
         }
@@ -567,14 +591,23 @@ static void stream_task(void *arg) {
         if (hold_prev && !hold) demo_playback_touch();   // 对话/全屏页结束:2 分钟计时重起
         hold_prev = hold;
         msg_promote_agent_wait();              // ASR 原话满 2s 后放行已到回复文字
+        // v1.4 长按 UP/DOWN 连翻:LONG 后 800ms 首翻、之后 1.5s/页,松手即停;只在台词卡有内容时生效
+        if (s_page_hold && demo_playback_card_adv() > 0) {
+            int64_t nw = esp_timer_get_time();
+            if (s_page_next_us && nw >= s_page_next_us) {
+                s_page_next_us = nw + PAGE_HOLD_INTERVAL_US;
+                if (s_page_hold == 1) demo_playback_card_prev_page();
+                else                  demo_playback_card_next_page();
+                demo_playback_bubble_refresh();
+                ESP_LOGI("stream", "page hold flip dir=%d", s_page_hold);
+            }
+        }
         // 流式字幕 + 自动翻页兜底:agent 文本在屏且有下页即按页停留翻页;
         // 不再以 TTS 仍在播为门槛,否则 transcript 在播完瞬间到达时永远停在第一页。
-        if (demo_stream_ui_state() == 5 && demo_playback_card_more()) {
+        if (!s_page_manual && !s_page_hold && demo_stream_ui_state() == 5 && demo_playback_card_more()) {
             int64_t nw = esp_timer_get_time();
             if (s_card_due_us == 0) {
-                int hanzi = demo_playback_card_adv() / 3;          // UTF-8 汉字 3 字节
-                if (hanzi < 1) hanzi = 1;
-                s_card_due_us = nw + (int64_t)hanzi * (int64_t)CARD_SEC_PER_HANZI;
+                s_card_due_us = nw + (int64_t)CARD_PAGE_MS * 1000LL;
             } else if (nw >= s_card_due_us) {
                 demo_playback_card_next_page();
                 s_card_due_us = 0;
@@ -586,6 +619,10 @@ static void stream_task(void *arg) {
         }
         demo_playback_tick();
         int64_t now = esp_timer_get_time();
+        // item95:配网页提示沿(未配网+超10s未连)变化时强制重贴吧台卡,免等下一次签名变化才上屏
+        { static bool s_hint_last;
+          bool h = prov_hint_now();
+          if (h != s_hint_last) { s_hint_last = h; demo_playback_bubble_refresh(); } }
         ds_state_t st = ds_state();
         if (st != st_prev) { st_prev = st; st_since = now; s_ds_since = now; }
         // 2026-11-25:看门狗与网络超时对齐。原 45s 比 chat 的 60s 超时短,前 45s 喊停、
@@ -611,6 +648,8 @@ static void stream_task(void *arg) {
             next_wifi_retry = now + (int64_t)backoff_s * 1000000;
         }
         if (s_wifi_ok) backoff_s = 5;
+        // 七轮实验:定时新闻播报整块禁用(保留代码,恢复时去掉 #if 0)
+#if 0
         // 定时新闻播报(2026-12-02 爵爷令):勾选开+静默 60s+全链空闲才播;
         // 屏保中先亮屏再播,按键/对话/录音/qwen 会话中本次跳过不补,断电重启从头计。
         {
@@ -619,17 +658,25 @@ static void stream_task(void *arg) {
             extern bool ds_news_idle(void);
             extern void ds_turn_text(const char *txt);
             extern const char *ds_news_prompt(void);
+            extern bool ds_news_try_rss(void);      // v1.5 板载 RSS 主线
             extern bool ds_ready(void);
             s_news_on = prov_news_on();
+            if (!s_news_on) next_news = 0;      // 关→开:从零起算,免开关瞬间立刻播
             if (s_news_on && now >= next_news) {
-                next_news = now + 600000000LL;   // 正式 600s(验证期曾缩 75s,已验毕)
+                extern int prov_news_int_min(void);
+                next_news = now + (int64_t)prov_news_int_min() * 60000000LL;   // v1.4:间隔读 NVS,默认120min
                 if (s_wifi_ok && !s_page_on && ds_state() == DS_IDLE && !qw_busy() &&
                     !stream_video_active() && !prov_active() && ds_news_idle() && ds_ready()) {
                     demo_playback_wake_remote();     // 屏保中也强行亮屏
                     vTaskDelay(pdMS_TO_TICKS(500));  // 等切态淡出+贴底图(~0.4s)再上文字
-                    if (ds_state() == DS_IDLE && !qw_busy() && ds_news_idle())
-                        ds_turn_text(ds_news_prompt());
-                    else ESP_LOGI("stream", "news skip(race) ds=%d qw=%d",
+                    if (ds_state() == DS_IDLE && !qw_busy() && ds_news_idle()) {
+                        // v1.5:先试板载 RSS;失败/无新鲜/全重复自动回退 ds_news_prompt 自搜
+                        if (ds_news_try_rss()) {
+                            ds_turn_text("");        // 空串=走 RSS 材料版 prompt(内部取 ds_news_prompt_rss)
+                        } else {
+                            ds_turn_text(ds_news_prompt());
+                        }
+                    } else ESP_LOGI("stream", "news skip(race) ds=%d qw=%d",
                                   (int)ds_state(), (int)qw_busy());
                 } else {
                     ESP_LOGI("stream", "news skip busy ds=%d qw=%d vid=%d idle=%d",
@@ -638,6 +685,7 @@ static void stream_task(void *arg) {
                 }
             }
         }
+#endif
         static int64_t last_hb;
         if (now - last_hb > 5000000) {               // 心跳:锁可用性/状态(诊「键无反应」)
             last_hb = now;
@@ -757,11 +805,6 @@ void demo_stream_enter(void) {
 static uint8_t s_ds_line[AUDIO_BLK * 4];   // DS 播放行缓冲 1920B
 static size_t s_ds_tail;                   // 行缓冲内残块字节数(不足一块留下轮)
 
-// ── 嘴型(爵爷 2026-11-24 令):TTS 播报时立绘嘴随音量开合,真 lip-sync ──
-// 0=闭 1=微开 2=开 3=大张。读在播片 tick,写在本 audio_task,单字节无锁。
-static volatile uint8_t s_mouth_fi;
-uint8_t demo_stream_mouth_frame(void) { return s_mouth_fi; }
-
 static void audio_task_exit(void) {
     s_audio_run = false; s_audio_task = NULL;
     vTaskDelete(NULL);
@@ -782,7 +825,7 @@ static void audio_task(void *arg) {
         ds_state_t st = ds_state();
         bool qw_on = qw_busy();
         // qwen 会话期锁 16k(上行直通 mic);DS 录音 16k;余 24k(TTS/待机)
-        uint32_t want_sr = (st == DS_REC || qw_on) ? MIC_SR : PLAY_SR;
+        uint32_t want_sr = (st == DS_REC || qw_on) ? MIC_SR : ds_play_rate();
         if (want_sr != cur_sr && st != DS_PLAY && !qw_playing()) {  // 只在静默期切,句中切爆音
             if (bsp_audio_set_format(want_sr, 16, 1) == ESP_OK) {
                 cur_sr = want_sr;
@@ -797,26 +840,13 @@ static void audio_task(void *arg) {
             qw_audio_tick(got_mic ? mic : NULL, got_mic ? AUDIO_CHUNK * 2 : 0, cur_sr);
             if (qw_play_muted()) {
                 s_ds_tail = 0;
-                s_mouth_fi = 0;
             }
-            // 下行:qw_play_drain 出 16k PCM,走与 DS 同一行缓冲/整块写/嘴型链
+            // 下行:qw_play_drain 出 16k PCM,走与 DS 同一行缓冲/整块写
             size_t n = qw_play_drain(s_ds_line + s_ds_tail, sizeof(s_ds_line) - s_ds_tail);
             s_play_bytes += (uint32_t)n;
-            if (n >= 2) {
-                const int16_t *pcm = (const int16_t *)(s_ds_line + s_ds_tail);
-                int32_t acc = 0;
-                size_t ns = n / 2;
-                for (size_t i = 0; i < ns; i++) acc += (int32_t)pcm[i] * pcm[i];
-                uint32_t av = ns ? (uint32_t)(acc / (int32_t)ns) : 0;
-                uint8_t want = (av < 90000u) ? 0 :
-                               (av < 2250000u) ? 1 : 2;   // 无大开档(爵爷 11-27):高档=中开
-                if (want > s_mouth_fi) s_mouth_fi = want;
-                else if (s_mouth_fi > 0) s_mouth_fi--;
-            }
             s_ds_tail += n;
             if (qw_play_muted()) {
                 s_ds_tail = 0;
-                s_mouth_fi = 0;
             } else if (s_ds_tail >= AUDIO_BLK) {
                 size_t w = s_ds_tail - (s_ds_tail % AUDIO_BLK);
                 if (bsp_audio_write(s_ds_line, w) != ESP_OK)
@@ -827,34 +857,63 @@ static void audio_task(void *arg) {
         } else if (st == DS_REC) {
             if (bsp_audio_read(mic, AUDIO_CHUNK * 2) == ESP_OK) ds_feed_mic(mic, AUDIO_CHUNK * 2);
         } else if (st == DS_PLAY) {
+            // item76 五轮:fade 隔离垫静音边界。欠载前对尾部 30ms 淡出,恢复时头部 30ms 淡入;
+            // 只在 PCM 样本域做,ring 记账不动。
+            enum { FADE_N = 720 };                    // 30ms @24k
+            static bool s_was_starved;
+            static int64_t s_last_i2s_us;
+            static unsigned s_i2s_gap;
             size_t n = ds_play_drain(s_ds_line + s_ds_tail, sizeof(s_ds_line) - s_ds_tail);
-            // 嘴型:就本块 PCM 算 RMS(几十次乘加,可忽略),升档立刻、降档每 20ms 退一档,免抖动
             s_play_bytes += (uint32_t)n;                  // 已播字节:台词卡翻页节奏按它折算
             if (n >= 2) {
-                const int16_t *pcm = (const int16_t *)(s_ds_line + s_ds_tail);
-                int32_t acc = 0;
+                int16_t *pcmw = (int16_t *)(s_ds_line + s_ds_tail);
                 size_t ns = n / 2;
-                for (size_t i = 0; i < ns; i++) acc += (int32_t)pcm[i] * pcm[i];
-                // 均值能量比阈值:省一次开方(av = acc/ns, 阈值取平方)
-                uint32_t av = ns ? (uint32_t)(acc / (int32_t)ns) : 0;
-                uint8_t want = (av < 90000u) ? 0 :          // <300 rms
-                               (av < 2250000u) ? 1 : 2;     // <1500/更高:中开封顶(爵爷 11-27 去大开)
-                if (want > s_mouth_fi) s_mouth_fi = want;   // 张口立即
-                else if (s_mouth_fi > 0) s_mouth_fi--;      // 收口每 20ms 退一档,免抖
+                size_t fh = ns < FADE_N ? ns : FADE_N;
+                if (s_was_starved) {
+                    for (size_t i = 0; i < fh; i++)
+                        pcmw[i] = (int16_t)(((int32_t)pcmw[i] * (int32_t)i) / (int32_t)fh);
+                    s_was_starved = false;
+                }
+                if (ds_play_drain_starved()) {
+                    size_t ft = ns < FADE_N ? ns : FADE_N;
+                    for (size_t i = 0; i < ft; i++)
+                        pcmw[ns - 1 - i] = (int16_t)(((int32_t)pcmw[ns - 1 - i] * (int32_t)i) / (int32_t)ft);
+                    s_was_starved = true;
+                }
             }
             s_ds_tail += n;
-            if (s_ds_tail >= AUDIO_BLK) {
+            if (!n) {
+                // item76:MiMo 分片间隙/预缓冲期间别让 I2S DMA 干跑。用 20ms 数字静音垫住;
+                // 有残块则补零成一整块冲出,保持 DMA 对齐,防爆音/杂音。
+                if (s_ds_tail < AUDIO_BLK) {
+                    memset(s_ds_line + s_ds_tail, 0, AUDIO_BLK - s_ds_tail);
+                    if (bsp_audio_write(s_ds_line, AUDIO_BLK) != ESP_OK)
+                        ESP_LOGW("stream", "audio silence write fail");
+                    s_ds_tail = 0;
+                    s_was_starved = true;
+                }
+                static unsigned s_ds_starve;
+                if ((++s_ds_starve % 25u) == 1u)   // 约 0.5s 一行,证明这是欠载垫音而非播放内容
+                    ESP_LOGW("stream", "ds play starvation: silence pad free=%u",
+                             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+            } else if (s_ds_tail >= AUDIO_BLK) {
                 size_t w = s_ds_tail - (s_ds_tail % AUDIO_BLK);   // 只写整 DMA 块
                 // 仪表(第 3 条):切率失败后 codec 休眠,write 返回 INVALID_STATE 会静默丢音,必须留痕
+                int64_t t0 = esp_timer_get_time();
+                if (s_last_i2s_us && t0 - s_last_i2s_us > 12000) {   // >12ms 空窗=DMA 可能已饿
+                    if ((++s_i2s_gap % 50u) == 1u)
+                        ESP_LOGW("stream", "i2s feed gap %dms n=%u", (int)((t0 - s_last_i2s_us) / 1000),
+                                 (unsigned)s_ds_tail);
+                }
                 if (bsp_audio_write(s_ds_line, w) != ESP_OK)
                     ESP_LOGW("stream", "audio write fail %u B", (unsigned)w);
+                s_last_i2s_us = esp_timer_get_time();
                 memmove(s_ds_line, s_ds_line + w, s_ds_tail - w);
                 s_ds_tail -= w;
             }
         } else {
             s_ds_tail = 0;
-            s_mouth_fi = 0;                                        // 非播报:闭嘴
-            s_play_bytes = 0; s_card_due_us = 0;                   // 非播报:卡回首页,节奏清零
+            s_play_bytes = 0;
         }
         vTaskDelay(pdMS_TO_TICKS(qw_on ? 1 : 20));
     }
@@ -887,8 +946,8 @@ void demo_stream_exit(void) {
 }
 
 // 推流暂停钩子:对话激活时停收/刷,腾 WiFi/CPU。存根待接音频后启用。
-void stream_set_paused(bool p) { (void)p; }  // 爵爷令:置位无效,播片不随对话态停
-static inline bool stream_paused(void) { return false; }  // 爵爷令:暂停播片机制废除
+void stream_set_paused(bool p) { demo_playback_pause(p); }  // r29 回退 r28:语音期重新暂停播片
+static inline bool stream_paused(void) { return false; }
 
 // DeepSeek 上云期堆腾挪:让渡气泡画布(13.2KB,轮毕按需重建)。
 // 实测上云期仅余 11.6KB → TLS 卡死(2026-11-23 串口档)。
@@ -1007,7 +1066,7 @@ static void rec_fail_notify(const char *why, bool in_turn) {
 // 连上过又掉线、或超 30s 仍无=真没联网,才指路去配 WiFi。
 static const char *wifi_fail_text(void) {
     return (!s_wifi_ever && esp_timer_get_time() < 30000000LL)
-         ? "正在联网,稍等几秒" : "没联网,先进设定页配WiFi";
+         ? "正在联网,稍等几秒" : "没联网,按齿轮进设定页配WiFi";
 }
 
 // DeepSeek 轮次(爵爷 2026-11-19 案)占 OK 短按:开录/停录上云;
@@ -1023,6 +1082,7 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
 
     // ── 全局长按 OK:先退掉当前页面,再直接起录(爵爷 2026-11-29 令)──
     if (btn == BSP_BTN_OK && ev == BSP_BTN_LONG) {
+        if (s_page_hold) { s_page_hold = 0; ESP_LOGI("stream", "page hold abort by OK long"); }   // v1.4:翻页中按 OK 立即起录并清翻页
         if (prov_active()) prov_exit();
         else if (s_page_on) ds_page_exit();
         else if (stream_video_active()) { stream_video_exit(); demo_playback_restore(); }
@@ -1080,7 +1140,17 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
                                             // (唯 PC server 断开/切PC显示才退;OK长按留给后续ASR mic)
         return;
     }
-    if (ev == BSP_BTN_LONG) return;         // 长按无功能(爵爷 2026-11-23:mic 无挂断,非 realtime)
+    if (ev == BSP_BTN_LONG) {
+        // v1.4 长按 UP/DOWN 连翻:LONG 启动(300ms 已按住),RELEASE 停;翻页中按 OK 清状态。
+        // 放 s_mic_held 检查之前会让录音中也能连翻,故仅在非 mic-held 时处理(下方 s_mic_held 块先吞)。
+        if ((btn == BSP_BTN_UP || btn == BSP_BTN_DOWN) && !s_mic_held) {
+            s_page_hold = (btn == BSP_BTN_UP) ? 1 : 2;
+            s_page_next_us = esp_timer_get_time() + PAGE_HOLD_FIRST_US;
+            s_page_manual = true;
+            ESP_LOGI("stream", "page hold start dir=%d", s_page_hold);
+        }
+        return;                             // 其余长按无功能(爵爷 2026-11-23:mic 无挂断,非 realtime)
+    }
     if (s_mic_held) {                       // 按住说话期间:只认 mic 松手,余键不理(爵爷令)
         if (btn == BSP_BTN_OK && ev == BSP_BTN_RELEASE) {
             s_mic_held = false; s_icon_pressed = false;
@@ -1088,9 +1158,23 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
         }
         return;
     }
+    // v1.4 长按 UP/DOWN 松手:停连翻(长按不产生 CLICK,故 RELEASE 是唯一收尾)
+    if ((btn == BSP_BTN_UP || btn == BSP_BTN_DOWN) && ev == BSP_BTN_RELEASE && s_page_hold) {
+        ESP_LOGI("stream", "page hold stop dir=%d", s_page_hold);
+        s_page_hold = 0;
+        s_page_next_us = 0;
+        return;
+    }
+    // 翻页中按 OK(PRESS 或 LONG):立即清翻页状态,后续走正常 OK 起录流程
+    if (btn == BSP_BTN_OK && (ev == BSP_BTN_PRESS || ev == BSP_BTN_LONG) && s_page_hold) {
+        s_page_hold = 0;
+        s_page_next_us = 0;
+        ESP_LOGI("stream", "page hold abort by OK");
+    }
     if ((btn == BSP_BTN_UP || btn == BSP_BTN_DOWN) && ev == BSP_BTN_CLICK && qw_ptt_busy()) return;
-    if (btn == BSP_BTN_UP   && ev == BSP_BTN_CLICK) { s_icon_sel = (s_icon_sel + 5) % 6; return; }  // 6 项轮转:VOLM/VOLP/NEWS/CARD/CHEV/GEAR(UP 反向)
-    if (btn == BSP_BTN_DOWN && ev == BSP_BTN_CLICK) { s_icon_sel = (s_icon_sel + 1) % 6; return; }
+    // item85:轮转固定 5 项,UI_FOC_NEWS 已不在值域,不会落入。
+    if (btn == BSP_BTN_UP   && ev == BSP_BTN_CLICK) { s_icon_sel = icon_rot(s_icon_sel, -1); return; }
+    if (btn == BSP_BTN_DOWN && ev == BSP_BTN_CLICK) { s_icon_sel = icon_rot(s_icon_sel, +1); return; }
     if (btn != BSP_BTN_OK) return;
     switch (s_icon_sel) {
     case UI_FOC_VOLM:                       // ①音量−:OK 单击 -10
@@ -1147,13 +1231,16 @@ void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev) {
         if (ev == BSP_BTN_CLICK) ds_page_enter();
         break;
     case UI_FOC_GEAR:                       // ⑤齿轮:配网(Wi-Fi + DeepSeek key)
-        if (ev == BSP_BTN_CLICK) prov_start();
+        if (ev == BSP_BTN_CLICK) {
+            prov_start();
+            if (!prov_active())            // r40:20s 等待后 abort 不能没反馈
+                rec_fail_notify("内存不足或被占用,配网页暂不可用", false);
+        }
         break;
     case UI_FOC_NEWS:                       // ⑥新闻播报:OK 单击切 NVS "news",与配网页同源即时生效
-        if (ev == BSP_BTN_CLICK) {
+        if (ev == BSP_BTN_CLICK) {             // item85:轮转不产 5,此 case 不可达;恢复轮转即复活
             s_news_on = !prov_news_on();
             prov_news_set(s_news_on);
-            // 爵爷 2026-12-02 三令:切换弹一行小字确认(走答话通道,下一轮自然覆盖)
             demo_stream_ds_notify(2, s_news_on ? "定时播报 开" : "定时播报 关");
             ESP_LOGI("stream", "news toggle -> %d", (int)s_news_on);
         }

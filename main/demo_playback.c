@@ -13,7 +13,6 @@
 #include <string.h>
 #include <stdbool.h>
 #include "freertos/FreeRTOS.h"
-#include "pb_mouth.h"     // 嘴型补丁 4 帧(爵爷 2026-11-24 令:TTS 时立绘张嘴)
 #include "freertos/task.h"
 // 爵门 UI 终版 2026-11-24:底图改为运行时生成、图标换 12 枚小蒙版(省 38.4KB 底图 + 12KB 图标)
 #include "pb_ui_icons.h"
@@ -144,12 +143,28 @@ void demo_playback_bubble_refresh(void) { s_bub_force = true; }
 static int  s_card_off;                           // 本页起点(相对 t)
 static int  s_card_adv;                           // 本屏推进字节数
 static bool s_card_more;                          // 后面还有
+// v1.4 长按连翻:页历史栈,UP=上一页(pop),DOWN=下一页(push)。上限 48 页(1024B 文本最多 ~50 页)。
+#define PB_CARD_HIST 48
+static int  s_card_hist[PB_CARD_HIST];
+static int  s_card_hist_n;
 int  demo_playback_card_adv(void)   { return s_card_adv; }
 bool demo_playback_card_more(void)  { return s_card_more; }
-void demo_playback_card_reset(void) { s_card_off = 0; s_card_adv = 0; s_card_more = false; s_bub_force = true; }
+void demo_playback_card_reset(void) {
+    s_card_off = 0; s_card_adv = 0; s_card_more = false; s_bub_force = true;
+    s_card_hist_n = 0;
+}
 void demo_playback_card_next_page(void) {
     if (!s_card_more || s_card_adv <= 0) return;
+    if (s_card_hist_n < PB_CARD_HIST) s_card_hist[s_card_hist_n++] = s_card_off;
     s_card_off += s_card_adv;
+    s_card_adv = 0;
+    s_card_more = false;
+    s_bub_force = true;
+}
+// v1.4:上一页(长按 UP)。弹栈回上一偏移;栈空(首页)不动。
+void demo_playback_card_prev_page(void) {
+    if (s_card_hist_n <= 0) return;
+    s_card_off = s_card_hist[--s_card_hist_n];
     s_card_adv = 0;
     s_card_more = false;
     s_bub_force = true;
@@ -173,6 +188,8 @@ static int64_t s_act_us;                         // 末次按键活动时刻
 static int64_t s_swallow_us;                     // 唤醒后吞键窗口(只针对唤醒那一次按键)
 static int     s_wake_btn = -1;                  // 触发唤醒的键;-1=无待吞
 static bool s_hold;                              // 真=暂停 120s 计时(对话/文字页中)
+static volatile bool s_playback_paused;          // 七轮:TTS/对话期真正停播片(不解码/不读flash/不刷屏)
+void demo_playback_pause(bool on) { s_playback_paused = on; }
 static volatile bool s_page;                     // 真=全屏文字页在身:立绘歇笔(爵爷 2026-11-23 裁①)
 
 // tjpgd B,G,R → RGB565 → 屏大端
@@ -226,6 +243,10 @@ static int s_dup;                                // 1=原尺寸 1:1(240 档),2=�
 #define C_ICON_NEWS_X   0x9CD4 // 未激活角标 X:中灰 #9C9AA4(与 app 灰字同族)
 
 static inline uint16_t sw(uint16_t v) { return __builtin_bswap16(v); }
+
+static inline uint16_t pb_dim565(uint16_t c) {          // 呼吸暗档:RGB 各半,仍在 RGB565 网格内
+    return (uint16_t)((((c >> 11) & 31) / 2 << 11) | (((c >> 5) & 63) / 2 << 5) | ((c & 31) / 2));
+}
 
 // 单行图标合成:按图标自带 w/h(混尺寸),颜色运行时给
 static void pb_blit_icon(int y, uint16_t *row, const pb_icon_t *ic, int ix, int iy, uint16_t col) {
@@ -291,18 +312,22 @@ static void pb_top_row(int y, uint16_t *row) {
         }
     }
     pb_blit_icon(y, row, &PB_UI_SPEAKER, 197, 6, C_ICON_SPK);
-    pb_blit_icon(y, row, &PB_UI_VOLM, 176, 6, (sel == 0) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_VOL);
-    pb_blit_icon(y, row, &PB_UI_VOLP, 218, 6, (sel == 1) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_VOL);
-    if (sel == 0) pb_focus_box(y, row, 175, 5, 16, 16);
-    if (sel == 1) pb_focus_box(y, row, 217, 5, 16, 16);
+    pb_blit_icon(y, row, &PB_UI_VOLM, 176, 6, (sel == UI_FOC_VOLM) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_VOL);
+    pb_blit_icon(y, row, &PB_UI_VOLP, 218, 6, (sel == UI_FOC_VOLP) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_VOL);
+    if (sel == UI_FOC_VOLM) pb_focus_box(y, row, 175, 5, 16, 16);
+    if (sel == UI_FOC_VOLP) pb_focus_box(y, row, 217, 5, 16, 16);
+    // item85(2026-12-03 爵士爷令):定时播报报纸入口暂时隐藏——入口不画不聚焦,
+    // 功能代码保留;恢复时把本段 if(0) 去掉并把 UI_FOC_* 回滚。
+#if 0
     {   // 2026-12-02 爵爷终定:第六轮转项=右上 x213,y26 音量簇下的报纸(不分上下栏)。
-        // 选中(sel==5)加暖金焦点框,OK 单击切 NVS;本体右下勾/X 随开关态;底部不再重复画。
+        // 选中(sel==UI_FOC_NEWS)加暖金焦点框,OK 单击切 NVS;本体右下勾/X 随开关态;底部不再重复画。
         bool nw = demo_stream_news_on();
         pb_blit_icon(y, row, &PB_UI_NEWS, 213, 26, nw ? C_TXT_AGENT : C_ICON_NEWS_OFF);
         pb_blit_icon(y, row, nw ? &PB_UI_NEWS_CHK : &PB_UI_NEWS_X, 232, 44,
                      nw ? C_ST_ANSWER : C_ICON_NEWS_X);
-        if (sel == 2) pb_focus_box(y, row, 212, 25, 26, 26);
+        if (sel == UI_FOC_NEWS) pb_focus_box(y, row, 212, 25, 26, 26);
     }
+#endif
 }
 
 // ── 台词卡文字:先折行成最多 3 行,再逐扫描行取墨迹(不建画布,省 14.9KB 堆) ──
@@ -367,13 +392,13 @@ static int pb_layout(const char *txt, int max_w, pb_line_t *out, int max_lines, 
 
 // 逐字形取 4bit 墨迹合成:字形盒垂直居中于行盒(与旧画布同法)
 static void pb_text_row(int y, uint16_t *row, const pb_line_t *ln, int n,
-                        int sx, int block_top, int first_shift, uint16_t col) {
+                        int sx, int block_top, bool center_each, uint16_t col) {
     extern const lv_font_t yumenBold17;
     const lv_font_t *ft = &yumenBold17;
     int cr = ((col >> 11) & 31) * 255 / 31, cg = ((col >> 5) & 63) * 255 / 63, cb = (col & 31) * 255 / 31;
     for (int i = 0; i < n; i++) {
         int top = block_top + (i * UI_LH_T) / 10;
-        int x = sx + (i == 0 ? first_shift : 0);
+        int x = center_each ? UI_CARD_X + (UI_CARD_W - ln[i].w) / 2 : sx;
         const char *p = ln[i].p;
         int left = ln[i].bytes;
         while (left > 0) {
@@ -421,6 +446,7 @@ static struct {
     const char *text;
     pb_line_t lines[UI_LINES];
     int n, x, top;
+    bool center_each;
     uint16_t color;
 } s_card_view;
 
@@ -466,6 +492,7 @@ static void pb_card_prepare(void) {
     s_card_view.top = pb_card_text_top(s_card_view.lines, n);
     s_card_view.x = (n > 1) ? UI_CARD_X + UI_TX
                             : UI_CARD_X + (UI_CARD_W - s_card_view.lines[0].w) / 2;
+    s_card_view.center_each = (demo_stream_ui_state() == 0);   // 待机引导逐行居中;答话多行仍左对齐便读
     s_card_view.valid = true;
 }
 
@@ -475,7 +502,7 @@ static void pb_card_row(int y, uint16_t *row) {
     if (ly < 0 || ly >= UI_CARD_H) return;
     int st = demo_stream_ui_state();                       // 0待机 1录音 2识别 3用户 4思考 5回答
     bool active = (st == 1 || st == 2 || st == 4);
-    bool foc = (demo_stream_icon_sel() == 3);              // ③ 台词卡/Mic
+    bool foc = (demo_stream_icon_sel() == UI_FOC_CARD);    // ③ 台词卡/Mic
     uint16_t frame = active ? C_ACTIVE : (foc ? C_FRAME_FOC : C_FRAME_IDLE);
     for (int x = 0; x < UI_CARD_W; x++) {
         int px = UI_CARD_X + x;
@@ -489,7 +516,7 @@ static void pb_card_row(int y, uint16_t *row) {
     }
     if (s_card_view.valid) {
         pb_text_row(y, row, s_card_view.lines, s_card_view.n,
-                    s_card_view.x, s_card_view.top, 0, s_card_view.color);
+                    s_card_view.x, s_card_view.top, s_card_view.center_each, s_card_view.color);
     }
 }
 
@@ -503,10 +530,10 @@ static void pb_bottom_row(int y, uint16_t *row) {
     pb_card_row(y, row);
     int sel = demo_stream_icon_sel();
     bool pr = demo_stream_icon_pressed();
-    pb_blit_icon(y, row, &PB_UI_CHEV, 213, 252, (sel == 4) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_IDLE);
-    pb_blit_icon(y, row, &PB_UI_GEAR, 213, 288, (sel == 5) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_IDLE);
-    if (sel == 4) pb_focus_box(y, row, 212, 251, 26, 26);
-    if (sel == 5) pb_focus_box(y, row, 212, 287, 26, 26);
+    pb_blit_icon(y, row, &PB_UI_CHEV, 213, 252, (sel == UI_FOC_CHEV) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_IDLE);
+    pb_blit_icon(y, row, &PB_UI_GEAR, 213, 288, (sel == UI_FOC_GEAR) ? (pr ? C_ST_REC : C_HILITE) : C_ICON_IDLE);
+    if (sel == UI_FOC_CHEV) pb_focus_box(y, row, 212, 251, 26, 26);
+    if (sel == UI_FOC_GEAR) pb_focus_box(y, row, 212, 287, 26, 26);
 }
 
 static int pb_outfunc(JDEC *jd, void *bitmap, JRECT *rect) {
@@ -522,19 +549,6 @@ static int pb_outfunc(JDEC *jd, void *bitmap, JRECT *rect) {
             if (s_dup == 2) { r0[2 * x + 1] = v; r0[PB_W + 2 * x] = v; r0[PB_W + 2 * x + 1] = v; }
         }
         if (s_dup == 1) pb_top_row(s_ty0 + y, r0 - (size_t)rect->left);  // 顶栏合成:r0 已偏移到本 MCU 块左缘
-        // 嘴型补丁(爵爷 2026-11-24 令):待机动带覆盖屏 y90..135,嘴在 y121..134 已含其中。
-        // 那 46 行本就每帧写,故此处只覆写行内 16 列像素:额外 SPI 0、堆 0、帧率零影响。
-        if (s_dup == 1 && s_ty0 == 90) {
-            int sy = s_ty0 + y;
-            if (sy >= PB_MOUTH_Y && sy < PB_MOUTH_Y + PB_MOUTH_H) {
-                uint8_t mf = demo_stream_mouth_frame();
-                if (mf) {                              // 帧0=闭嘴:不覆写,保持原画无痕
-                    const uint16_t *mrow = pb_mouth[mf] + (size_t)(sy - PB_MOUTH_Y) * PB_MOUTH_W;
-                    uint16_t *dst = r0 - (size_t)rect->left + PB_MOUTH_X;
-                    for (int i = 0; i < PB_MOUTH_W; i++) dst[i] = sw(mrow[i]);
-                }
-            }
-        }
         if (rect->right == (int)jd->width - 1) {          // 本源行满:每 16 源行整块写一次
             int last = (y == (int)jd->height - 1);
             if ((y - s_srow0) == 15 || last) {
@@ -716,7 +730,7 @@ static void pb_saver_hint(void) {
             if (y >= TY && y < TY + 18) {
                 static const char TXT[] = "任意键激活";            // 5 汉字×17=85px,x78 居中
                 pb_line_t ln = { TXT, (int)sizeof(TXT) - 1, 5 * 17, 0, UI_H1 - 1 };
-                pb_text_row(y, row, &ln, 1, 78, TY, 0, C_TXT_AGENT);
+                pb_text_row(y, row, &ln, 1, 78, TY, false, C_TXT_AGENT);
             }
         }
         esp_lcd_panel_draw_bitmap(s_panel, 0, TY0 + r, 240, TY0 + r + rows, buf);
@@ -803,6 +817,19 @@ bool demo_playback_tick(void) {
             s_dimmed = true;
             bsp_display_backlight(PB_DIM_PCT);
         }
+    }
+    // 七轮:对话/TTS 期只停「播片帧解码」,UI/状态文本/切态照旧重绘;
+    // 整帧早退会把「按住说话/识别中」等状态文本一起冻住。
+    if (s_playback_paused) {
+        if (s_mode) {
+            int sig = demo_stream_ui_sig();
+            if (sig != s_icon_sig) {
+                bool sec_only = (s_icon_sig >= 0) && (((sig ^ s_icon_sig) >> 6) == 0);
+                s_icon_sig = sig;
+                if (sec_only) pb_repaint_card(); else pb_repaint_static();
+            }
+        }
+        return false;
     }
     if (now < s_next_us) return false;
     s_next_us += 1000000 / PB_FPS;

@@ -25,6 +25,7 @@ void demo_stream_enter(void); void demo_stream_exit(void);
 void demo_stream_key(bsp_btn_t btn, bsp_btn_ev_t ev);
 void demo_playback_reset(void);              // 本地轮播:回到片头(推流恢复后下次起播用)
 bool demo_playback_tick(void);               // 推流空闲时喂;到点解/画一帧,返回是否真画了
+void demo_playback_pause(bool on);            // 真=停播片(对话/TTS 期)
 bool demo_playback_wake(int btn);             // 任意键:唤醒待机动态并重置 120s 计时;真=本键仅唤醒
 bool demo_playback_key_swallow(int btn, int ev); // 只吞唤醒那一次按键的后续事件(350ms 内)
 int  demo_playback_pending(void);              // >=0 表示正在切态(淡入淡出),此时勿丢键
@@ -33,6 +34,7 @@ int  demo_playback_card_adv(void);
 bool demo_playback_card_more(void);
 void demo_playback_card_reset(void);
 void demo_playback_card_next_page(void);
+void demo_playback_card_prev_page(void);       // v1.4 长按 UP=上一页
 int  demo_playback_mode(void);               // 0=屏保 1=待机
 void demo_playback_touch(void);              // 重置 120s 计时
 void demo_playback_hold(bool on);            // 暂停 120s 计时(对话/文字页中)
@@ -45,12 +47,28 @@ bool prov_news_on(void);                    // 定时新闻播报勾选(默认�
 void prov_news_set(bool on);                // 主界面第六图标:写同一 NVS key,即时生效
 void ds_news_activity(void);                // 按键活动打点(定时播报据此跳过)
 bool ds_news_idle(void);                    // 距上次按键 >60s(对话/录音忙闲由调用方另查)
-void prov_start(void);                      // 齿轮:开 AP+配网页+屏显二维码
+// v1.4 新配置(2026-12-02):NVS tts/news_int/news_prompt/persona_on
+bool prov_tts_on(void);                     // 语音回复开关(默认开)
+void prov_tts_set(bool on);                 // 写 NVS "tts"
+int  prov_news_int_min(void);               // 新闻间隔(分钟),默认 120,钳 10-1440
+void prov_news_prompt(char *buf, size_t cap); // 自定义播报提示词,空串=默认
+bool prov_persona_on(void);                 // 人设启用(默认开;关=用内置默认)
+void prov_start(void);                      // 齿轮:STA 有 IP 开 LAN 配网页(二维码 http://ip),否则 AP+配网页
 void prov_exit(void);                       // 退配网页
 int  prov_get(const char *key, char *buf, size_t cap);   // 读 NVS("ssid"/"pass"/"dkey")
 void demo_playback_bubble_refresh(void);      // 2026-11-23:字幕出字后强贴气泡(不靠一次性 dirty)
-int  demo_stream_icon_sel(void);             // 焦点:0音量− 1音量+ 2台词卡/Mic 3展开 4齿轮 5新闻播报
+// item85(2026-12-03 爵士爷令):定时播报报纸入口暂时隐藏——轮转剔 NEWS,UI_FOC_NEWS=5
+// 值域外不可达;恢复时 NEWS 改回 2、其余 +1、icon_rot 改回门控版、case 与报纸块去 #if0。
+// demo_stream.c/demo_playback.c 共用,勿在两处各写裸数字(r31 齿轮 bug 即此因)。
+#define UI_FOC_VOLM 0
+#define UI_FOC_VOLP 1
+#define UI_FOC_CARD 2
+#define UI_FOC_CHEV 3
+#define UI_FOC_GEAR 4
+#define UI_FOC_NEWS 5
+int  demo_stream_icon_sel(void);             // 焦点:0音量− 1音量+ 2台词卡/Mic 3展开 4齿轮(item85 报纸入口隐藏)
 bool demo_stream_news_on(void);              // 新闻播报当前态(图标三态/签名用,stream_task 每拍刷新)
+bool demo_stream_selftest_busy(void);          // 开机云端自检 TLS 窗口(配网页避让)
 bool demo_stream_icon_pressed(void);         // OK 按下态
 int  demo_stream_ui_state(void);             // 卡六态:0待机 1录音 2识别 3用户 4思考 5回答
 int  demo_stream_ui_tone(void);              // 文字色档:0象牙白 1暖金 2红(错) 3冰青 4琥珀 5珊瑚
@@ -61,7 +79,6 @@ int  demo_stream_rec_secs(void);             // 录音秒数(居中态拼 02s)
 int  demo_stream_ui_sig(void);               // 绘制签名:选中/按下/六态/秒数 任一变化即重贴
 int  demo_stream_volume(void);               // 当前音量百分比
 void demo_stream_msg_clear(void);            // 屏保触发:清台词卡文字(全屏页与历史不动)
-uint8_t demo_stream_mouth_frame(void);      // 嘴型 0=闭 1=微开 2=开 3=大张(TTS lip-sync)
 
 void demo_button_enter(void);  void demo_button_exit(void);
 void demo_button_key(bsp_btn_t btn, bsp_btn_ev_t ev);
