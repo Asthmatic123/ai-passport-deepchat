@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "lwip/sockets.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
 #include "demo_radio.h"
@@ -32,6 +34,14 @@ static lv_obj_t *s_qr;          // item93 LAN 页:lv_qrcode 动态码
 static char s_lan_ip[16];       // STA IP 串,LAN 页 QR 内容与手输小字共用
 static lv_image_dsc_t s_dsc[2];
 static uint8_t *s_px[2];
+// r43 三步配网:/wifi 只连 WiFi(不重启)→ STA 连接 → 得 IP 自动切 LAN 码屏
+static bool s_is_lan;               // 本次配网页是否 LAN 模式(决定页面是否给「连接 WiFi」按钮)
+static volatile bool s_wait_ip;     // 已保存 WiFi、等 STA 拿 IP
+static int64_t s_wait_t0;
+static char s_wait_ssid[33];
+static lv_obj_t *s_wait_lab;        // AP 屏第三行文案(正在连接/连接失败)
+static volatile bool s_dns_stop;    // captive portal DNS 任务停止旗
+static TaskHandle_t s_dns_task;
 
 // 配网期一次性池:body/v/JSON/AP 列表只在配网页活着时才占堆,常态归零还给 DS 的 TLS。
 // 此前四者 9,128B 常驻 .bss;C3 无 PSRAM,静态与堆同一块 DRAM,自检 TLS 就缺这口。
@@ -40,10 +50,10 @@ static uint8_t *s_px[2];
 // +新闻提示词 1,533B+其余字段)>2,048B 会截,form_get 按字段边界+UTF-8 不劈字,截断字段按「无该字段」处理,
 // 与旧版 4,096B 池的截断语义一致(钳制,非溢出)。textarea 回填最坏 511×5(&amp;)+38B 标签≈2,593B>P_BODY,
 // 转义循环 P_BODY-16 护栏截断安全。scan JSON 单条 ~51B+SSID≤32B,P_JSON 1024 约容 18 个 AP,超出者截舍。
-#define P_BODY   3072   // item92:2048→3072,多 key 场景留量;池增量 1KB,PROV_START_MIN_FREE 40KB 仍宽裕
+#define P_BODY   2048   // r46:池瘦身兜底(3072→2048,页面仍能发;POST 人设超长按字段边界截断语义不变)
 #define P_VAL    512
 #define P_JSON   1024
-#define AP_CACHE_N 24
+#define AP_CACHE_N 12   // r46:24→12,省 ~800B;预扫缓存条目减半,页面下拉够用
 // item74 追加修:SoftAP 启动不能与开机自检/对话 TLS 堆峰并发。2026-12-02 实测并发时
 // pool 后仅 free=11.3KB/maxblk=7.6KB,WiFi beacon alloc fail 后 hostap_attach Load access fault。
 // 门槛按「pool 分配前」空闲账:正常开机后 free≈70KB/maxblk≥32KB,远低于此即先等。
@@ -274,10 +284,10 @@ static const char PAGE[] =
 "font-size:16px;line-height:1.5;border-radius:8px;border:1px solid #3a3a44;"
 "background:#20202a;color:#eee' placeholder='手动输入 Wi-Fi 名'><br>"
 "<input type=hidden name=ssid id=ssid>"
-"<button type=button onclick='rescan()' style='margin:6px 0;padding:8px 16px'>搜索附近 Wi-Fi</button>"
-"<span id=wstat style='color:#888;margin-left:8px'>重扫会短暂断开热点连接，失败请刷新页面重连</span>"
+"<span id=wstat style='color:#888;margin-left:8px'>正在搜索附近 WiFi，请稍候约 3 秒…</span>"
 "<span id=ssiderr style='display:none;color:#ff6b6b'>请填写 Wi-Fi 名</span><br><br>"
 "密码<br><input name=pass type=password style='width:95%'><br><br>"
+"@WIFIBTN@"
 "<label>云端 API</label>"
 "<select name=linkmode id=linkmode style='width:95%;padding:10px;"
 "background:#fff;color:#111;border:2px solid #111;border-radius:8px;font-weight:600'>"
@@ -292,8 +302,8 @@ static const char PAGE[] =
 "<label>语言模型 LLM</label>"
 "<select name=lprov id=lprov style='width:95%'>"
 "<option value='sf'>默认-免费-硅基流动 Xing4.1-Preview &gt; Xing4.0-29B &gt; Qwen3-8B</option>"
-"<option value='mb'>面壁 MiniCPM-V-4.7</option>"
-"<option value='sn'>商汤 SenseNova 6.8-flash-lite</option>"
+"<option value='mb'>免费-面壁 MiniCPM-V-4.7</option>"
+"<option value='sn'>免费-商汤 SenseNova 6.8-flash-lite</option>"
 "<option value='ds'>低价-deepseek-v4.1flash</option>"
 "<option value='lan'>局域网 openai 兼容（magpie/ollama，模型建议关闭思考）</option></select>"
 "<label>语音合成 TTS</label>"
@@ -306,15 +316,15 @@ static const char PAGE[] =
 // 爵爷令 2026-12-03:千问全链暂停——Qwen Key 框隐藏(display:none),保留 DOM 供 JS g('k_qkey')/@K_QKEY@ 不崩
 "<div class=kr style='display:none'>Qwen Key <a href='https://www.qianwenai.com' target=_blank rel=noopener>千问云</a>"
 " <span id=r_qkey class=req></span><br><input name=qkey id=k_qkey placeholder='sk-...' style='width:95%'></div>"
-"<div class=kr>面壁 Key <a href='https://api.modelbest.cn' target=_blank rel=noopener>api.modelbest.cn</a>"
+"<div class=kr>面壁 Key <a href='https://platform.modelbest.cn/console/keys' target=_blank rel=noopener>登录</a>"
 " <span id=r_mbkey class=req></span><br><input name=mbkey id=k_mbkey placeholder='sk-...' style='width:95%'></div>"
-"<div class=kr>商汤 Key <a href='https://token.sensenova.cn' target=_blank rel=noopener>token.sensenova.cn</a>"
+"<div class=kr>商汤 Key <a href='https://platform.sensenova.cn/console/keys' target=_blank rel=noopener>登录</a>"
 " <span id=r_snkey class=req></span><br><input name=snkey id=k_snkey placeholder='sk-...' style='width:95%'></div>"
-"<div class=kr>MiMo Key <a href='https://api.xiaomimimo.com' target=_blank rel=noopener>xiaomimimo.com</a>"
+"<div class=kr>MiMo Key <a href='https://platform.xiaomimimo.com' target=_blank rel=noopener>登录</a>"
 " <span id=r_mkey class=req></span><br><input name=mkey id=k_mkey placeholder='MiMo API Key' style='width:95%'></div>"
-"<div class=kr>硅基流动 Key <a href='https://cloud.siliconflow.cn' target=_blank rel=noopener>cloud.siliconflow.cn</a>"
+"<div class=kr>硅基流动 Key <a href='https://cloud.siliconflow.cn' target=_blank rel=noopener>登录</a>"
 " <span id=r_skey class=req></span><br><input name=skey id=k_skey placeholder='sk-...' style='width:95%'></div>"
-"<div class=kr>DeepSeek Key <a href='https://platform.deepseek.com' target=_blank rel=noopener>platform.deepseek.com</a>"
+"<div class=kr>DeepSeek Key <a href='https://platform.deepseek.com/api_keys' target=_blank rel=noopener>登录</a>"
 " <span id=r_dkey class=req></span><br><input name=key id=k_dkey placeholder='sk-...' style='width:95%'></div>"
 "<label>magpie 网关 / openai 兼容（兜底 LLM，可空）</label>"
 "地址 <span id=r_mgw_url class=req></span><br><input name=mgw_url id=k_mgw_url value='http://192.168.5.4:3425' style='width:95%'><br>"
@@ -358,23 +368,20 @@ static const char PAGE[] =
 "if(j.aps&&j.aps.length){for(var i=0;i<j.aps.length;i++){var a=j.aps[i];"
 "var o=document.createElement('option');o.value=a.s;o.textContent=a.s+'  '+a.r+'dBm';sel.appendChild(o);}}"
 "else{var o0=document.createElement('option');o0.value='';"
-"o0.textContent=j.scanned?'没搜到,可手填':'扫描失败,可手填';sel.appendChild(o0);}"
+"o0.textContent='没搜到，可手动填';sel.appendChild(o0);}"
 "var ot=document.createElement('option');ot.value='__OTHER__';ot.textContent='其他(手输)';sel.appendChild(ot);"
 "var cur=h.value.replace(/^\\s+|\\s+$/g,'');"
 "if(!cur&&j.aps&&j.aps.length)sel.value=j.aps[0].s;"
 "else if(cur){sel.value=cur;if(sel.value!=cur){sel.value='__OTHER__';m.value=cur;}}"
 "onSel();return j.aps&&j.aps.length?j.aps.length:0;}"
-"async function loadCache(){try{var r=await fetch('/scan');"
-"if(r.status==409){document.getElementById('wstat').textContent='设备正在对话，稍后再试';return;}"
-"var j=await r.json();var n=renderAps(j);"
-"document.getElementById('wstat').textContent=n?'缓存 '+n+' 个（点下拉选）':'没搜到缓存，可手填或点搜索';}"
-"catch(e){document.getElementById('wstat').textContent='加载缓存失败，可手填';}}"
-"async function rescan(){var s=document.getElementById('wstat');s.textContent='搜索中…约2秒（重扫会断线）';"
-"try{var r=await fetch('/scan?fresh=1');"
-"if(r.status==409){s.textContent='设备正在对话，稍后再试';return;}"
-"var j=await r.json();var n=renderAps(j);"
-"s.textContent=n?'找到 '+n+' 个（仅 2.4GHz）':'没搜到，可手填';}"
-"catch(e){s.textContent='扫描失败，可手填';loadCache();}}"
+// r45:页面打开即自动扫描——先吃 prov_start 预扫缓存;缓存空才触发设备重扫(AP 模式临时开 STA 接口)
+"async function loadAps(){var st=g('wstat');st.textContent='正在搜索附近 WiFi，请稍候约 3 秒…';"
+"try{var r=await fetch('/scan');var j=await r.json();var n=renderAps(j);"
+"if(n){st.textContent='已扫描 '+n+' 个（仅 2.4GHz）';return;}"
+"st.textContent='没搜到，正在重新搜索…';"
+"var r2=await fetch('/scan?fresh=1');var j2=await r2.json();var n2=renderAps(j2);"
+"st.textContent=n2?('已扫描 '+n2+' 个（仅 2.4GHz）'):'没搜到，可手动填';}"
+"catch(e){st.textContent='没搜到，可手动填';}}"
 "document.getElementById('wsel').addEventListener('change',onSel);"
 "document.getElementById('ssidin').addEventListener('input',function(){"
 "if(document.getElementById('wsel').value=='__OTHER__')document.getElementById('ssid').value=this.value;"
@@ -400,7 +407,7 @@ static const char PAGE[] =
 "['linkmode','aprov','lprov','tts','mvoice'].forEach(function(i){g(i).addEventListener('change',upd)});"
 "KY.forEach(function(i){g('k_'+i).addEventListener('input',upd)});upd();}"
 "setv('@LINKMODE@','@APROV@','@LPROV@','@TTSV@','@MVOICE@');"
-"loadCache();"
+"loadAps();"
 "</script></body>";
 
 // 页面里 @X@ 占位符处回填 NVS 存档。用 chunk 分段发,不把整页塞进 snprintf——
@@ -497,7 +504,18 @@ static esp_err_t h_root(httpd_req_t *r) {
     // @NEWS@ 排第二把 tpl 跳到尾部,@TTS@/@DVOICEOPTS@/@QVOICEOPTS@/@PERSONA_ON@/@PERSONA@ 全裸奔)。
     // 现按「模板中最早的 mark」逐个替换,顺序天然正确;@PERSONA@ 值是转义后的 textarea(s_body/o)。
     // (@STRM@ 已不在模板且 strm 不再由网页处理,不列入。)
+    // r43:AP 模式才给「连接 WiFi」按钮;LAN 模式空串=不显示
+    char wb[600] = "";
+    if (!s_is_lan)
+        snprintf(wb, sizeof(wb),
+            "<div style='margin:4px 0 12px'>"
+            // r47:改真表单提交(formaction),不依赖 JS;JS 失效也能提交 WiFi
+            "<button type=submit form=sf formaction='/wifi' style='padding:10px 22px;font-size:16px;"
+            "border-radius:8px;border:2px solid #111;background:#FACC15;color:#111;font-weight:700'>连接 WiFi</button>"
+            "<div style='color:#888;font-size:13px;margin-top:4px'>只连 WiFi 不保存 key;"
+            "连上后设备屏会出新二维码,手机切回家网络再扫。</div></div>");
     struct { const char *mark; const char *val; size_t vlen; } subs[] = {
+        { "@WIFIBTN@", wb, 0 },
         { "@LINKMODE@", lm, 0 }, { "@APROV@", ap, 0 }, { "@LPROV@", lp, 0 },
         { "@TTSV@", tv, 0 }, { "@MVOICE@", mv, 0 }, { "@MVOICEOPTS@", s_mopt, 0 },
         { "@PERSONA_ON@", po, 0 }, { "@PERSONA@", NULL, (size_t)o },
@@ -561,11 +579,14 @@ static void save_key(const char *nvs, char *v) {
 }
 
 static esp_err_t h_save(httpd_req_t *r) {
+    ESP_LOGI(TAG, "save start free=%u maxblk=%u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     // v1.4.1:人设解码上限 511B(P_VAL 512),URL 编码最坏 3 倍 → 单字段 ~1,533B;body 2,047B 内截断,
     // form_get 按字段边界解析,截掉的字段按「无该字段」处理(留空=保持原值/默认),不产生半残写入。
     // 池在 prov_start 分配,免压 httpd 4KB 栈;配网结束即还堆。
     if (!s_body) return httpd_resp_send_500(r);
-    char *body = s_body, *v = s_v;
+    char *body = s_body, *v = s_v;   // h_save:正文与小缓冲
     int n = 0, cap = P_BODY - 1;
     while (n < cap) {
         int k = httpd_req_recv(r, body + n, cap - n);
@@ -745,7 +766,14 @@ static esp_err_t h_scan(httpd_req_t *r) {
     char q[24] = "";
     httpd_req_get_url_query_str(r, q, sizeof(q));
     bool fresh = strstr(q, "fresh=1") != NULL;
-    bool ok = (s_ap_n > 0 && !fresh) ? true : scan_fill();
+    bool ok;
+    if (!s_is_lan) {
+        // r46:AP 模式绝不再切 APSTA——一次补扫就把 STA 侧内存(~20KB)钉死,页面发不出。
+        // 只给 prov_start 预扫缓存;缓存空就回空,页面提示手填。
+        ok = (s_ap_n > 0);
+    } else {
+        ok = (!fresh && s_ap_n > 0) ? true : scan_fill();   // LAN:STA 在,直接扫
+    }
     char *out = s_out;
     int off = snprintf(out, P_JSON, "{\"scanned\":%s,\"aps\":[", ok ? "true" : "false");
     for (int i = 0; i < (int)s_ap_n && off < (int)P_JSON - 64; i++) {
@@ -762,6 +790,150 @@ static esp_err_t h_scan(httpd_req_t *r) {
     off += snprintf(out + off, P_JSON - off, "]}");
     httpd_resp_set_type(r, "application/json");
     return httpd_resp_send(r, out, off);
+}
+
+// ── r43 三步配网:captive portal DNS + /wifi 只连 WiFi + 得 IP 自动切 LAN 码 ──
+// AP 模式专用:任何 A 查询回 192.168.4.1,配合 httpd "/*" 302,手机连热点即弹配置页。
+// 顺带做「等 IP 30s 超时」看门狗(本任务每 200ms 一拍)。
+static void prov_screen(bool lan);   // 前向:prov_on_sta_ip 建 LAN 页用
+
+static void dns_stop(void) {
+    if (!s_dns_task) return;
+    s_dns_stop = true;
+    for (int i = 0; i < 50 && s_dns_task; i++) vTaskDelay(pdMS_TO_TICKS(20));
+    if (s_dns_task) { vTaskDelete(s_dns_task); s_dns_task = NULL; }
+    ESP_LOGI(TAG, "portal stop(dns)");
+}
+
+static void dns_task(void *arg) {
+    (void)arg;
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) { ESP_LOGW(TAG, "portal dns socket fail"); s_dns_task = NULL; vTaskDelete(NULL); return; }
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET; a.sin_port = htons(53); a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0) {
+        ESP_LOGW(TAG, "portal dns bind fail");
+        close(fd);
+        s_dns_task = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ESP_LOGI(TAG, "portal dns up");
+    uint8_t q[512], rsp[600];
+    while (!s_dns_stop) {
+        if (s_wait_ip && esp_timer_get_time() - s_wait_t0 > 30000000LL) {   // 30s 无 IP:屏上给失败提示,留在 AP 页可重试
+            s_wait_ip = false;
+            ESP_LOGW(TAG, "sta connect timeout ssid=%s", s_wait_ssid);
+            esp_wifi_set_mode(WIFI_MODE_AP);   // r44:连接失败回 AP-only 省内存,页面可重试
+            if (s_wait_lab && bsp_lvgl_lock(200)) {
+                lv_label_set_text(s_wait_lab, "连接失败,请检查 WiFi 名/密码后重试");
+                bsp_lvgl_unlock();
+            }
+        }
+        struct sockaddr_in from;
+        socklen_t fl = sizeof(from);
+        int n = recvfrom(fd, q, sizeof(q), 0, (struct sockaddr *)&from, &fl);
+        if (n < 12 || (q[2] & 0x80)) continue;        // 太短/响应包忽略
+        int i = 12;
+        while (i < n && q[i]) i += (int)q[i] + 1;
+        i++;
+        if (i + 4 > n) continue;                       // 问题段不完整
+        if (i + 4 + 16 > (int)sizeof(rsp)) continue;
+        memcpy(rsp, q, (size_t)i + 4);
+        rsp[2] = 0x81; rsp[3] = 0x80;                  // QR=1 RD RA
+        rsp[6] = 0; rsp[7] = 1;                        // ANCOUNT=1
+        rsp[8] = rsp[9] = rsp[10] = rsp[11] = 0;
+        int o = i + 4;
+        rsp[o++] = 0xC0; rsp[o++] = 0x0C;              // 指向问题名
+        rsp[o++] = 0; rsp[o++] = 1;                    // A
+        rsp[o++] = 0; rsp[o++] = 1;                    // IN
+        rsp[o++] = 0; rsp[o++] = 0; rsp[o++] = 0; rsp[o++] = 60;
+        rsp[o++] = 0; rsp[o++] = 4;
+        rsp[o++] = 192; rsp[o++] = 168; rsp[o++] = 4; rsp[o++] = 1;
+        sendto(fd, rsp, o, 0, (struct sockaddr *)&from, fl);
+    }
+    close(fd);
+    ESP_LOGI(TAG, "portal dns exit");
+    s_dns_task = NULL;
+    vTaskDelete(NULL);
+}
+
+// 未知路径/捕获探测(connectivitycheck 等):302 回配置页,系统据此弹「需登录」页
+static esp_err_t h_portal(httpd_req_t *r) {
+    httpd_resp_set_status(r, "302 Found");
+    httpd_resp_set_hdr(r, "Location", "http://192.168.4.1/");
+    httpd_resp_set_type(r, "text/plain");
+    return httpd_resp_sendstr(r, "go to http://192.168.4.1/");
+}
+
+// 只连 WiFi:写 NVS 后即时切 STA,不重启;成功后屏自动换 LAN 码(见 prov_on_sta_ip)
+static esp_err_t h_wifi(httpd_req_t *r) {
+    ESP_LOGI(TAG, "wifi-only req");   // r47:确认请求到达(form 提交路径)
+    if (!s_on || s_is_lan) return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "仅首次配网可用");
+    if (!s_body) return httpd_resp_send_500(r);
+    char *body = s_body;
+    int n = 0, cap = P_BODY - 1;
+    while (n < cap) {
+        int k = httpd_req_recv(r, body + n, cap - n);
+        if (k <= 0) break;
+        n += k;
+    }
+    body[n] = 0;
+    char ssid[64] = "", pass[64] = "";
+    int sl = form_get(body, "ssid", ssid, sizeof(ssid));
+    int pl = form_get(body, "pass", pass, sizeof(pass));
+    if (sl <= 0 || !ssid[0]) return httpd_resp_send_err(r, HTTPD_400_BAD_REQUEST, "WiFi 名不能为空");
+    prov_put("ssid", ssid);
+    if (pl >= 0) prov_put("pass", pass);
+    ESP_LOGI(TAG, "wifi-only save ssid=%s passlen=%d", ssid, pl > 0 ? pl : 0);   // 只打长度,不打密码
+    wifi_config_t cfg = {0};
+    strlcpy((char *)cfg.sta.ssid, ssid, sizeof(cfg.sta.ssid));
+    strlcpy((char *)cfg.sta.password, pass, sizeof(cfg.sta.password));
+    // r44:配网期是 AP-only,连接时临时回 APSTA(页面要接着发);得 IP 后 prov_on_sta_ip 切 STA-only
+    esp_wifi_set_mode(WIFI_MODE_APSTA);
+    esp_wifi_set_config(WIFI_IF_STA, &cfg);
+    esp_wifi_connect();                                 // 失败不自动风暴:on_wifi_disc 在 prov_active 期被抑制
+    s_wait_ip = true; s_wait_t0 = esp_timer_get_time();
+    strlcpy(s_wait_ssid, ssid, sizeof(s_wait_ssid));
+    if (s_wait_lab && bsp_lvgl_lock(200)) {
+        char t[64];
+        snprintf(t, sizeof(t), "正在连接 %.32s…请稍候", ssid);
+        lv_label_set_text(s_wait_lab, t);
+        bsp_lvgl_unlock();
+    }
+    httpd_resp_set_type(r, "text/html; charset=utf-8");
+    return httpd_resp_sendstr(r,
+        "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>"
+        "<body style='font-family:sans-serif;background:#111;color:#eee;padding:18px;line-height:1.7'>"
+        "<h3 style='color:#FACC15;margin-top:24px'>正在连接 WiFi…</h3>"
+        "<p>成功后设备屏幕会出现新二维码。<br>请把手机 WiFi 切回家里的网络,再扫屏上二维码继续填 key。</p>"
+        "<p style='color:#999'>连接失败可回来改密码重试。</p>"
+        "<p><a style='color:#7dd3fc' href='/'>返回</a></p></body>");
+}
+
+// demo_stream 的 GOT_IP 回调转进来:配网等待态 → 切 LAN 码屏 + 停 AP/DNS
+void prov_on_sta_ip(const char *ip) {
+    if (!s_on || !s_wait_ip || !ip || !ip[0]) return;
+    s_wait_ip = false;
+    s_is_lan = true;
+    snprintf(s_lan_ip, sizeof(s_lan_ip), "%s", ip);
+    ESP_LOGI(TAG, "sta got ip=%s -> lan screen, portal stop", s_lan_ip);
+    dns_stop();
+    esp_wifi_set_mode(WIFI_MODE_STA);   // 停 AP:手机自动退回家里网络;httpd 仍 0.0.0.0,STA IP 可访问
+    esp_wifi_connect();                 // 模式切换若断链则立即重连(已连时返回 ERR_WIFI_CONN,无害)
+    if (bsp_lvgl_lock(500)) {
+        lv_obj_t *old = s_scr;
+        s_scr = NULL; s_img[0] = s_img[1] = NULL; s_qr = NULL; s_wait_lab = NULL;
+        prov_screen(true);
+        lv_screen_load(s_scr);
+        if (old) lv_obj_delete(old);
+        free(s_px[0]); s_px[0] = NULL;
+        free(s_px[1]); s_px[1] = NULL;
+        lv_obj_invalidate(s_scr);
+        bsp_lvgl_unlock();
+    }
 }
 
 // ── 屏:白底两码 ──
@@ -819,7 +991,11 @@ static void prov_screen(bool lan) {
     // 保底 sc2 必显;每档失败都留 heap 实况日志。
     static const int SC_TRY[] = { 4, 3, 2 };
     int w[2] = { 0, 0 };
-    for (int t = 0; t < 3 && !s_px[0]; t++) {
+    // r46 分级:heap 不足(如 <12KB)直接放弃二维码,改纯文字屏——省 5-15KB,先保页面能开
+    unsigned free_qr = (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT);
+    bool want_qr = free_qr >= 12288;
+    if (!want_qr) ESP_LOGW(TAG, "qr skip: heap low free=%u", free_qr);
+    for (int t = 0; want_qr && t < 3 && !s_px[0]; t++) {
         int sc = SC_TRY[t];
         w[0] = qr[0].n * sc; w[1] = qr[1].n * sc;
         // r40:两码分开 malloc——单块 15.4KB 在碎堆上难凑,拆成 ~8.7K+~6.7K 两块成功率高得多
@@ -852,9 +1028,18 @@ static void prov_screen(bool lan) {
     y_lab[0] = dy;                    y_qr[0] = dy + lh + gp;
     y_lab[1] = y_qr[0] + w[0] + gp;   y_qr[1] = y_lab[1] + lh + gp;
     y_lab[2] = y_qr[1] + w[1] + gp;
-    mk_label(s_scr, "① 连 Wi-Fi: AI Passport", 8, y_lab[0]);
-    mk_label(s_scr, "② 扫码开 192.168.4.1 填表", 8, y_lab[1]);
-    mk_label(s_scr, "填好保存,设备自动重启", 8, y_lab[2]);
+    if (s_px[0]) {
+        mk_label(s_scr, "① 连 Wi-Fi: AI Passport", 8, y_lab[0]);
+        mk_label(s_scr, "② 扫码开 192.168.4.1 填表", 8, y_lab[1]);
+        // r43:第三行给 /wifi 等待/失败文案复用(connect 成功后整屏换 LAN 码)
+        s_wait_lab = mk_label(s_scr, "填 WiFi 后点「连接 WiFi」", 8, y_lab[2]);
+    } else {   // r46 纯文字兜底(无码)
+        mk_label(s_scr, "WiFi: AI Passport", 8, y_lab[0]);
+        mk_label(s_scr, "浏览器打开 192.168.4.1", 8, y_lab[1]);
+        s_wait_lab = mk_label(s_scr, "填 WiFi 和密码，点「连接 WiFi」", 8, y_lab[2]);
+    }
+    lv_obj_set_width(s_wait_lab, 224);
+    lv_label_set_long_mode(s_wait_lab, LV_LABEL_LONG_WRAP);
 
     for (int i = 0; i < 2; i++) {
         int n = qr[i].n, sc = s_qr_sc, w = n * sc, stride = (n + 7) / 8;
@@ -876,6 +1061,8 @@ static void prov_screen(bool lan) {
 void prov_start(void) {
     if (s_on) return;
     s_on = true;            // 先置位:stream_task 自检/新闻见 prov_active 即让路,堵住启动竞态
+    s_is_lan = false;       // 进入时未知;AP 分支保持 false,LAN 分支置 true
+    s_wait_ip = false; s_wait_lab = NULL;
     int waited = 0;
     for (;;) {
         unsigned free8 = (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT);
@@ -896,7 +1083,8 @@ void prov_start(void) {
         vTaskDelay(pdMS_TO_TICKS(100));
         waited += 100;
     }
-    if (waited) ESP_LOGI(TAG, "prov start ready after %dms", waited);
+    if (waited) ESP_LOGI(TAG, "prov start ready after %dms free=%u", waited,
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
     if (!s_pool) {          // 配网期一次性池,配网结束/重启即还堆(常态 0B .bss)
         size_t need = P_BODY + P_VAL + P_JSON + AP_CACHE_N * sizeof(wifi_ap_record_t);
         s_pool = malloc(need);
@@ -958,8 +1146,14 @@ void prov_start(void) {
         ap.ap.ssid_len = (uint8_t)strlen(PROV_SSID);
         ap.ap.max_connection = 4;
         ap.ap.authmode = WIFI_AUTH_OPEN;
-        if (ds_state() == DS_IDLE) scan_fill();                // 预扫:此刻 AP 未起,断流不伤手机;对话中不扫
-        esp_err_t e = esp_wifi_set_mode(WIFI_MODE_APSTA);      // STA 不动,DS 照连
+        // 预扫:此刻仍带 STA 接口,断流不伤手机;对话中不扫。r46:AP-only 后没有 STA,补扫已删,这里必须尽力成功
+        if (ds_state() == DS_IDLE) {
+            scan_fill();
+            ESP_LOGI(TAG, "pre-scan n=%u", (unsigned)s_ap_n);
+        } else ESP_LOGI(TAG, "pre-scan skipped(ds busy)");
+        // r44 紧急减负:配网期改 AP-only,释放 STA 侧内存(r43 实测配网期 heap 只剩 ~2KB,httpd 发不出页)。
+        // AP-only 下 /scan?fresh=1 会带护栏临时回 APSTA 扫一次(r45 页面自动扫描);/wifi 连接时同样临时回 APSTA。
+        esp_err_t e = esp_wifi_set_mode(WIFI_MODE_AP);
         if (e != ESP_OK) ESP_LOGW(TAG, "mode %s(%d)", esp_err_to_name(e), e);
         e = esp_wifi_set_config(WIFI_IF_AP, &ap);
         if (e != ESP_OK) ESP_LOGW(TAG, "ap cfg %s(%d)", esp_err_to_name(e), e);
@@ -972,22 +1166,43 @@ void prov_start(void) {
             esp_netif_t *apn = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
             esp_netif_ip_info_t ip = {0};
             if (apn && esp_netif_get_ip_info(apn, &ip) == ESP_OK)
-                ESP_LOGI(TAG, "ap up ssid=%s ip=" IPSTR, PROV_SSID, IP2STR(&ip.ip));
+                ESP_LOGI(TAG, "ap up ssid=%s ip=" IPSTR " free=%u maxblk=%u", PROV_SSID, IP2STR(&ip.ip),
+                         (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
             else ESP_LOGW(TAG, "ap up fail: no ap netif/ip");
         }
+        // r43 captive portal:任意域名解析到本机 + "/*" 302,手机连热点即弹配置页
+        // r44:按堆实况分级——heap 不足宁可放弃 captive portal,先保页面/AP 主功能
+        unsigned free2 = (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT);
+        unsigned maxb2 = (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+        if (!s_dns_task && free2 >= 10240 && maxb2 >= 6144) {
+            s_dns_stop = false;
+            if (xTaskCreate(dns_task, "provdns", 3072, NULL, 4, &s_dns_task) != pdPASS) {
+                s_dns_task = NULL;
+                ESP_LOGW(TAG, "portal dns start fail, captive portal degraded");
+            }
+        } else if (!s_dns_task) {
+            ESP_LOGW(TAG, "portal dns skip: heap low free=%u maxblk=%u, 手输 192.168.4.1", free2, maxb2);
+        }
     }
+    s_is_lan = lan;
 
     if (!s_srv) {
         httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
         cfg.stack_size = 8192;   // v1.4.1:4096 实测溢出(串口 stack overflow in task httpd),h_root 分段
                                 // 发送+转义循环+httpd 内部缓冲超 4KB;取 8192 留一倍余量,DRAM 代价 4KB
-        cfg.max_uri_handlers = 4;
+        cfg.max_uri_handlers = 6;
+        cfg.uri_match_fn = httpd_uri_match_wildcard;   // r43:"/*" 兜底(无通配的 handler 仍精确匹配)
         cfg.lru_purge_enable = true;
         if (httpd_start(&s_srv, &cfg) == ESP_OK) {
             httpd_register_uri_handler(s_srv, &(httpd_uri_t){ .uri = "/", .method = HTTP_GET, .handler = h_root });
             httpd_register_uri_handler(s_srv, &(httpd_uri_t){ .uri = "/save", .method = HTTP_POST, .handler = h_save });
             httpd_register_uri_handler(s_srv, &(httpd_uri_t){ .uri = "/scan", .method = HTTP_GET, .handler = h_scan });
-            ESP_LOGI(TAG, "http://192.168.4.1/ up");
+            httpd_register_uri_handler(s_srv, &(httpd_uri_t){ .uri = "/wifi", .method = HTTP_POST, .handler = h_wifi });
+            httpd_register_uri_handler(s_srv, &(httpd_uri_t){ .uri = "/*", .method = HTTP_ANY, .handler = h_portal });
+            ESP_LOGI(TAG, "httpd up free=%u maxblk=%u",
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                     (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         } else ESP_LOGW(TAG, "httpd start fail");
     }
     if (bsp_lvgl_lock(500)) {
@@ -1005,14 +1220,17 @@ void prov_start(void) {
 
 void prov_exit(void) {
     if (!s_on) return;
+    s_wait_ip = false;
+    s_wait_lab = NULL;
+    dns_stop();
     s_on = false;
     free(s_pool);
     s_pool = s_body = s_v = s_out = NULL;
     s_ap_rec = NULL; s_ap_n = 0;
     if (s_srv) { httpd_stop(s_srv); s_srv = NULL; }
-    {   // r40:AP 兜底路径断过 STA,退出配网页恢复重连(已连则幂等跳过)
+    {   // r40/r44:配网期是 AP-only(STA 内存已释放),退出时恢复 STA 模式并重连(已连则幂等跳过)
         extern bool demo_stream_wifi_ok(void);
-        if (!demo_stream_wifi_ok()) esp_wifi_connect();
+        if (!demo_stream_wifi_ok()) { esp_wifi_set_mode(WIFI_MODE_STA); esp_wifi_connect(); }
     }
     if (bsp_lvgl_lock(500)) {
         if (s_prev_scr) lv_screen_load(s_prev_scr);

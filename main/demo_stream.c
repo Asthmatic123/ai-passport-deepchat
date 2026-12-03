@@ -491,6 +491,7 @@ static void on_got_ip(void *a, esp_event_base_t b, int32_t id, void *d) {
     ESP_LOGI("stream", "IP: " IPSTR, IP2STR(&e->ip_info.ip));
     s_wifi_ok = true;
     s_wifi_ever = true;
+    { char ip[16]; snprintf(ip, sizeof(ip), IPSTR, IP2STR(&e->ip_info.ip)); prov_on_sta_ip(ip); }
     ds_sntp_start();                            // SNTP 对时:新闻 prompt 日期锚(2026-12-02 幻觉根修)
     stream_video_wifi_up(true);
     // WiFi 通即后台守护监听:PC 随时可接入抢占(不可手动退出)

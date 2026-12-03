@@ -54,6 +54,7 @@ int  prov_news_int_min(void);               // 新闻间隔(分钟),默认 120,�
 void prov_news_prompt(char *buf, size_t cap); // 自定义播报提示词,空串=默认
 bool prov_persona_on(void);                 // 人设启用(默认开;关=用内置默认)
 void prov_start(void);                      // 齿轮:STA 有 IP 开 LAN 配网页(二维码 http://ip),否则 AP+配网页
+void prov_on_sta_ip(const char *ip);        // r43:配网等待态收到 STA IP → 自动切 LAN 码屏
 void prov_exit(void);                       // 退配网页
 int  prov_get(const char *key, char *buf, size_t cap);   // 读 NVS("ssid"/"pass"/"dkey")
 void demo_playback_bubble_refresh(void);      // 2026-11-23:字幕出字后强贴气泡(不靠一次性 dirty)
