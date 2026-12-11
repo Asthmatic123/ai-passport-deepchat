@@ -1,0 +1,60 @@
+menu "Demo stream"
+    config DEMO_WIFI_SSID
+        string "WiFi SSID for TCP stream demo"
+        default ""
+    config DEMO_WIFI_PASSWORD
+        string "WiFi password for TCP stream demo"
+        default ""
+endmenu
+
+menu "DeepSeek direct voice"
+    config DEEPSEEK_API_KEY
+        string "DeepSeek API key (empty = feature off)"
+        default ""
+    config DEEPSEEK_MODEL
+        string "chat model"
+        default "deepseek-chat"
+    config DEEPSEEK_VOICE
+        string "TTS voice_id: stella(female) / tide(male)"
+        default "stella"
+    config DEEPSEEK_MAX_REC_S
+        int "max record seconds per turn"
+        default 30
+endmenu
+
+menu "MiMo TTS test"
+    config MIMO_API_KEY
+        string "MiMo API key (test only; empty = NVS mkey/DS fallback)"
+        default ""
+endmenu
+
+menu "SiliconFlow free chain"
+    config SF_API_KEY
+        string "SiliconFlow API key (test only; empty = NVS skey/DS fallback)"
+        default ""
+    config SF_ASR_MODEL
+        string "SiliconFlow ASR model"
+        default "XingChenAGI/XingChenASR-V3.2"
+    config SF_CHAT_MODEL
+        string "SiliconFlow chat model"
+        default "XingChenAGI/Xing4.1-Preview"
+    config SF_FALLBACK_MODEL
+        string "SiliconFlow fallback chat model"
+        default "Qwen/Qwen2.5-7B-Instruct"
+endmenu
+
+menu "DeepSeek web tools"
+    config DEEPSEEK_WEB_SEARCH
+        bool "enable server-side web search (deepseek_web_search)"
+        default y
+endmenu
+
+menu "Qwen realtime voice"
+    config QWEN_RT_ENABLED
+        bool "compile Qwen realtime voice path (currently paused)"
+        default n
+        help
+          The Qwen realtime path is paused in firmware. Keep it out of the
+          image by default so its session buffers do not occupy static RAM;
+          enable only when reactivating the link.
+endmenu
