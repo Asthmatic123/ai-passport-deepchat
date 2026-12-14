@@ -1,0 +1,10 @@
+build/
+build-prod/
+build-test/
+sdkconfig
+sdkconfig.old
+managed_components/
+.vscode/
+.idea/
+__pycache__/
+*.pyc
